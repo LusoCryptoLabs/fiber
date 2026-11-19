@@ -514,13 +514,22 @@ async fn test_external_signer_claims_a_payment_held_for_it_then_its_share() {
     verify(&settled).expect("the commitment lock accepts the share");
 }
 
-/// Sign requests until the LSP has revoked a commitment, after a completed payment.
+/// Sign requests until the LSP has revoked a commitment, after a completed payment. Returns the
+/// LSP's commitments kept at the end, and those kept before the payment, which the signer has
+/// since pruned.
 async fn after_a_payment(
     tenant: &NetworkNode,
     lsp: &NetworkNode,
     signer: &ChannelSigner<MemoryStore>,
     channel_id: Hash256,
-) -> Vec<RecoveryRecord> {
+) -> (Vec<RecoveryRecord>, Vec<RecoveryRecord>) {
+    let before: Vec<_> = signer
+        .recovery_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.reference.for_remote)
+        .collect();
     let amount = 40_000;
     let payment = tenant
         .send_payment_keysend(lsp, amount, false)
@@ -550,7 +559,7 @@ async fn after_a_payment(
                 .max_by_key(|r| r.reference.version)
                 .is_some_and(|r| r.settlement.data.tlcs.is_empty() && r.reference.version > 2);
             if revoked && settled {
-                return records;
+                return (records, before.clone());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -566,10 +575,11 @@ async fn after_a_payment(
 async fn test_external_signer_takes_the_cell_of_a_revoked_commitment_the_lsp_published() {
     init_tracing();
     let ([tenant, lsp], channel_id, _store, signer) = new_channel().await;
-    let records = after_a_payment(&tenant, &lsp, &signer, channel_id).await;
-    // The oldest revoked one: the LSP's newest revocation, of a later version, takes it too.
+    let (records, before) = after_a_payment(&tenant, &lsp, &signer, channel_id).await;
+    // The oldest revoked one, from before the payment and pruned since: the LSP's newest
+    // revocation, of a later version, takes it too.
     let mut revoked = None;
-    for record in &records {
+    for record in before.iter().chain(&records) {
         if signer
             .peer_revocation(&record.transaction)
             .await
@@ -591,7 +601,15 @@ async fn test_external_signer_takes_the_cell_of_a_revoked_commitment_the_lsp_pub
         .context
         .revoked
         .version;
-    assert!(newest_revoked >= revoked.reference.version);
+    assert!(
+        newest_revoked > revoked.reference.version,
+        "an older commitment than the newest revocation's: {} against {newest_revoked}",
+        revoked.reference.version
+    );
+    assert!(
+        records.iter().all(|r| r.reference != revoked.reference),
+        "pruned from the signer's records"
+    );
     let published = revoked.transaction.clone();
     place(&published);
     let fee_lock = wallet(9);
@@ -655,7 +673,7 @@ async fn test_external_signer_takes_the_cell_of_a_revoked_commitment_the_lsp_pub
 async fn test_external_signer_takes_its_share_from_the_lsps_commitment() {
     init_tracing();
     let ([tenant, lsp], channel_id, _store, signer) = new_channel().await;
-    let records = after_a_payment(&tenant, &lsp, &signer, channel_id).await;
+    let (records, _) = after_a_payment(&tenant, &lsp, &signer, channel_id).await;
     let peer = records
         .into_iter()
         .max_by_key(|r| r.reference.version)

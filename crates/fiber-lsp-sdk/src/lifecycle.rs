@@ -307,6 +307,40 @@ impl LifecycleState {
         }
         Ok(())
     }
+    /// Drops the records a revocation made useless, so a channel's state stays one size however
+    /// many payments it makes: the whole state is saved and backed up at every signature. In each
+    /// lane, below its newest revocation (the peer's with its complete signature, or ours as we
+    /// signed it):
+    /// - the commitments go. The peer's are all taken by that one revocation (recovery.rs,
+    ///   `peer_revocation`: the commitment lock takes a cell with a revocation of any version at
+    ///   or above its own), and ours were revoked, so publishing one would give the peer the
+    ///   channel. The one at the newest revocation stays, for a retry of that revocation;
+    /// - the revocations go, but the peer's first: a watcher can be handed the first and the
+    ///   newest version the peer revoked.
+    pub fn prune(&mut self) {
+        for peer in [true, false] {
+            let counted = |r: &RevocationRecord| {
+                r.context.revoked.for_remote == peer && (!peer || r.signature.is_some())
+            };
+            let versions = || {
+                self.revocations
+                    .iter()
+                    .filter(|r| counted(r))
+                    .map(|r| r.context.revoked.version)
+            };
+            let (Some(first), Some(newest)) = (versions().min(), versions().max()) else {
+                continue;
+            };
+            self.commitments
+                .retain(|r| r.reference.for_remote != peer || r.reference.version >= newest);
+            self.revocations.retain(|r| {
+                r.context.revoked.for_remote != peer
+                    || r.context.revoked.version >= newest
+                    || (peer && counted(r) && r.context.revoked.version == first)
+            });
+        }
+    }
+
     pub fn find(&self, reference: &CommitmentReference) -> Result<&RecoveryRecord, SignerError> {
         self.commitments
             .iter()

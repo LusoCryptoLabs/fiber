@@ -3351,3 +3351,159 @@ async fn prepare_and_sign_onchain_accepts_separate_fee_sponsor_and_rejects_overs
             .is_err());
     }
 }
+
+/// Signs the revocations of `versions` in `receiving`'s lane, in order; returns the last one's
+/// content and context.
+async fn revoke(
+    f: &Fixture,
+    receiving: bool,
+    versions: std::ops::RangeInclusive<u64>,
+) -> (ChannelSigningContent, RevocationContext) {
+    let mut last = None;
+    for version in versions {
+        let (content, context) = f.revocation(receiving, version).await;
+        let prepared = f
+            .signer
+            .prepare_revocation(content.clone(), context.clone(), 100)
+            .await
+            .unwrap();
+        f.signer.sign_revocation(prepared, 100).await.unwrap();
+        last = Some((content, context));
+    }
+    last.unwrap()
+}
+
+async fn kept(f: &Fixture, receiving: bool) -> (Vec<u64>, Vec<u64>) {
+    let records = f
+        .signer
+        .recovery_records()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.reference.for_remote == receiving)
+        .map(|r| r.reference.version)
+        .collect();
+    let revocations = f
+        .signer
+        .revocation_records()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.context.revoked.for_remote == receiving)
+        .map(|r| r.context.revoked.version)
+        .collect();
+    (records, revocations)
+}
+
+/// A lane keeps nothing below its newest revocation but the peer's first one, and a retry of that
+/// revocation is still answered (`LifecycleState::prune`).
+#[tokio::test]
+async fn a_lane_keeps_nothing_below_its_newest_revocation() {
+    for receiving in [false, true] {
+        let f = Fixture::new(false).await;
+        f.sign(receiving, 0, f.opening()).await;
+        let mut last = None;
+        for version in 1..=4 {
+            f.sign(receiving, version, f.opening()).await;
+            last = Some(revoke(&f, receiving, version..=version).await);
+        }
+        let (content, context) = last.unwrap();
+        let (records, revocations) = kept(&f, receiving).await;
+        assert_eq!(
+            records,
+            vec![4, 5],
+            "lane {receiving}: the commitments from the newest revocation's on"
+        );
+        assert_eq!(
+            revocations,
+            if receiving { vec![1, 4] } else { vec![4] },
+            "lane {receiving}: the newest revocation, and the peer's first"
+        );
+        let retry = f
+            .signer
+            .prepare_revocation(content, context, 100)
+            .await
+            .expect("a retry of the newest revocation is still answered");
+        f.signer.sign_revocation(retry, 100).await.unwrap();
+        // The other lane is untouched.
+        let (other, _) = kept(&f, !receiving).await;
+        assert!(other.is_empty());
+    }
+}
+
+/// The peer's commitments it has not revoked stay, however many come after: until its
+/// revocation of a state is in, that state can still go on chain and a claim needs its record.
+#[tokio::test]
+async fn the_peers_states_stay_until_its_revocation_is_in() {
+    let f = Fixture::new(false).await;
+    f.sign(true, 0, f.opening()).await;
+    f.sign(true, 1, f.opening()).await;
+    revoke(&f, true, 1..=1).await;
+    // The peer's next state, signed before its revocation of state 2 is in.
+    f.sign(true, 2, f.opening()).await;
+    let (records, revocations) = kept(&f, true).await;
+    assert_eq!(
+        records,
+        vec![1, 2, 3],
+        "nothing below the one revocation in"
+    );
+    assert_eq!(revocations, vec![1]);
+    let unrevoked = f
+        .signer
+        .recovery_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.reference.for_remote && r.reference.version == 2)
+        .unwrap();
+    assert_eq!(
+        f.signer
+            .peer_published_record(&unrevoked.transaction)
+            .await
+            .unwrap()
+            .reference,
+        unrevoked.reference
+    );
+    assert!(f
+        .signer
+        .peer_revocation(&unrevoked.transaction)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// Many states on, the lanes hold the same few records, and a pruned peer commitment is still
+/// taken by the newest revocation.
+#[tokio::test]
+async fn the_lanes_stay_small_however_many_states() {
+    let f = Fixture::new(false).await;
+    f.sign(false, 0, f.opening()).await;
+    f.sign(true, 0, f.opening()).await;
+    let first_peer = f
+        .signer
+        .recovery_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.reference.for_remote)
+        .unwrap();
+    let mut sizes = None;
+    for version in 1..=20 {
+        f.sign(false, version, f.opening()).await;
+        f.sign(true, version, f.opening()).await;
+        revoke(&f, false, version..=version).await;
+        revoke(&f, true, version..=version).await;
+        let (ours, our_revocations) = kept(&f, false).await;
+        let (theirs, their_revocations) = kept(&f, true).await;
+        let now = (ours.len(), theirs.len(), our_revocations.len());
+        assert_eq!(*sizes.get_or_insert(now), now, "{ours:?} {theirs:?}");
+        assert!(their_revocations.len() <= 2, "{their_revocations:?}");
+    }
+    let taking = f
+        .signer
+        .peer_revocation(&first_peer.transaction)
+        .await
+        .unwrap()
+        .expect("the newest revocation takes the first, pruned, commitment");
+    assert_eq!(taking.context.revoked.version, 20);
+}

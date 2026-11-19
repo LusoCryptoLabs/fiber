@@ -19,6 +19,11 @@ use crate::{
 use crate::protocol::{PreparedValidation, SigningData};
 
 const STORE_FORMAT_VERSION: u16 = 1;
+/// The channel signing state as written: 7 since a channel's lifecycle drops what its newest
+/// revocations took (`LifecycleState::prune`). 6 is the same layout, unpruned, and is read too.
+/// A signer from before reads only 6, so it refuses a pruned state rather than take it as
+/// complete.
+const SIGNING_STATE_FORMAT: u16 = 7;
 const DERIVATION_VERSION: u16 = 1;
 const METADATA_KEY: &[u8] = b"fiber-lsp-sdk/signer/metadata";
 const CHANNEL_KEY_PREFIX: &[u8] = b"fiber-lsp-sdk/signer/channel/";
@@ -106,7 +111,7 @@ impl Default for StoredSigningState {
         Self {
             opening_binding: None,
             commitment: None,
-            format_version: 6,
+            format_version: SIGNING_STATE_FORMAT,
             revision: 0,
             nonces: Vec::new(),
             signed_requests: Vec::new(),
@@ -1364,6 +1369,7 @@ impl<S: SignerStore> ChannelSigner<S> {
                 commitment
                     .lifecycle
                     .complete(&prepared.content, partial.partial_signature)?;
+                commitment.lifecycle.prune();
             }
             state.commitment = Some(commitment);
         }
@@ -1440,10 +1446,12 @@ impl<S: SignerStore> ChannelSigner<S> {
                         SignerError::CorruptStore("missing signing store version".to_string())
                     })?;
                 match version {
-                    6 => match decoded_get(bytes) {
+                    6 | SIGNING_STATE_FORMAT => match decoded_get(bytes) {
                         Some(state) => state,
                         None => {
-                            let state = decode_signing_state(bytes)?;
+                            let mut state = decode_signing_state(bytes)?;
+                            // Written back as 7, pruned by the next signature.
+                            state.format_version = SIGNING_STATE_FORMAT;
                             decoded_put(bytes.to_vec(), state.clone());
                             state
                         }
@@ -2130,5 +2138,51 @@ mod tests {
             .is_empty());
         let fresh: StoredSigningState = decode(&bytes).unwrap();
         assert_eq!(encode(&fresh).unwrap(), bytes);
+    }
+
+    /// A state an older signer wrote (format 6) loads and is written back as 7, which a signer
+    /// from before refuses (it reads 6 only), as it refuses any other format.
+    #[tokio::test]
+    async fn a_format_6_state_loads_and_is_written_back_as_7() {
+        let f = crate::commitment_tests::Fixture::new(false).await;
+        f.sign(false, 0, f.opening()).await;
+        let key = signing_state_store_key(f.signer.channel_key_id());
+        let written = f.store.get(&key).await.unwrap().unwrap();
+        assert_eq!(
+            &written[..2],
+            &7u16.to_le_bytes(),
+            "a new state is written as 7"
+        );
+        let mut old: StoredSigningState = decode(&written).unwrap();
+        old.format_version = 6;
+        let old_bytes = encode(&old).unwrap();
+        assert_eq!(&old_bytes[..2], &6u16.to_le_bytes());
+        assert!(f
+            .store
+            .compare_and_swap(&key, Some(&written), &old_bytes)
+            .await
+            .unwrap());
+        let (encoded, loaded) = f.signer.load_signing_state().await.unwrap();
+        assert_eq!(encoded.as_deref(), Some(old_bytes.as_slice()));
+        assert_eq!(loaded.format_version, 7);
+        assert_eq!(loaded.revision, old.revision);
+        f.sign(false, 1, f.opening()).await;
+        let after = f.store.get(&key).await.unwrap().unwrap();
+        assert_eq!(&after[..2], &7u16.to_le_bytes(), "written back as 7");
+        for version in [0u16, 1, 5, 8] {
+            let mut other = loaded.clone();
+            other.format_version = version;
+            let bytes = encode(&other).unwrap();
+            let current = f.store.get(&key).await.unwrap();
+            assert!(f
+                .store
+                .compare_and_swap(&key, current.as_deref(), &bytes)
+                .await
+                .unwrap());
+            assert_eq!(
+                f.signer.load_signing_state().await.err(),
+                Some(SignerError::UnsupportedStoreVersion(version))
+            );
+        }
     }
 }
