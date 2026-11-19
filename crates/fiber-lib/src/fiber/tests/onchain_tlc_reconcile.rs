@@ -3769,28 +3769,73 @@ async fn assert_excluded_payer_reconciliation(
     other_inflight: bool,
     block_payment: bool,
 ) {
+    assert_excluded_payer_reconciliation_with(
+        close_flag,
+        live_actor,
+        partial_failure,
+        reused_attempt,
+        other_inflight,
+        block_payment,
+        PeerRemoval::Untouched,
+    )
+    .await
+}
+
+/// How the peer had removed an offered TLC when the channel closed, before that removal committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeerRemoval {
+    Untouched,
+    Failed,
+    Fulfilled,
+}
+
+async fn assert_excluded_payer_reconciliation_with(
+    close_flag: CloseFlags,
+    live_actor: bool,
+    partial_failure: bool,
+    reused_attempt: bool,
+    other_inflight: bool,
+    block_payment: bool,
+    peer_removal: PeerRemoval,
+) {
     use crate::fiber::graph::NetworkGraphStateStore;
     use crate::fiber::payment::SendPaymentDataBuilder;
     use fiber_types::{AttemptStatus, PaymentHopData, PaymentSession, PaymentStatus};
 
     let mut node = NetworkNode::new().await;
     let channel_id = gen_rand_sha256_hash();
-    let payment_hash = gen_rand_sha256_hash();
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash = payment_hash_for(preimage, HashAlgorithm::CkbHash);
     let mut state = empty_channel_state(channel_id);
     state.state = ChannelState::Closed(
         close_flag
             | CloseFlags::WAITING_ONCHAIN_SETTLEMENT
             | CloseFlags::ONCHAIN_SETTLEMENT_CONFIRMED,
     );
+    let seeded_status = if peer_removal == PeerRemoval::Untouched {
+        OutboundTlcStatus::LocalAnnounced
+    } else {
+        OutboundTlcStatus::RemoveWaitAck
+    };
     let mut tlc = tlc_info(
         TLCId::Offered(0),
-        TlcStatus::Outbound(OutboundTlcStatus::LocalAnnounced),
+        TlcStatus::Outbound(seeded_status.clone()),
         payment_hash,
         HashAlgorithm::CkbHash,
     );
     tlc.attempt_id = Some(1);
     // Exclusion is conclusive even before the TLC's expiry.
     tlc.expiry = u64::MAX;
+    tlc.removed_reason = match peer_removal {
+        PeerRemoval::Untouched => None,
+        PeerRemoval::Failed => Some(RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+            TlcErr::new(TlcErrorCode::HoldTlcTimeout),
+            &tlc.shared_secret,
+        ))),
+        PeerRemoval::Fulfilled => Some(RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+            payment_preimage: preimage,
+        })),
+    };
     state.tlc_state.add_offered_tlc(tlc);
     state.funding_tx = Some(
         TransactionBuilder::default()
@@ -3947,11 +3992,34 @@ async fn assert_excluded_payer_reconciliation(
     wait_for_settlement_completion(&node, channel_id).await;
     let finished = node.store.get_channel_actor_state(&channel_id).unwrap();
     let tlc = finished.tlc_state.get(&TLCId::Offered(0)).unwrap();
+    if peer_removal == PeerRemoval::Fulfilled {
+        // The confirmed commitment paid the peer: the payment succeeded with its preimage.
+        assert!(matches!(
+            tlc.removed_reason,
+            Some(RemoveTlcReason::RemoveTlcFulfill(_))
+        ));
+        assert_eq!(
+            node.store.get_attempt(payment_hash, 1).unwrap().status,
+            AttemptStatus::Success,
+            "excluded fulfilled TLC must complete its attempt (live={live_actor})"
+        );
+        assert_eq!(
+            node.store.get_persisted_payment_status(payment_hash),
+            Some(PaymentStatus::Success)
+        );
+        node.stop().await;
+        return;
+    }
     assert!(
         matches!(tlc.removed_reason, Some(RemoveTlcReason::RemoveTlcFail(_))),
         "excluded TLC must fail before channel finalizes (live={live_actor})"
     );
-    assert_eq!(tlc.outbound_status(), OutboundTlcStatus::RemoteRemoved);
+    if peer_removal == PeerRemoval::Failed {
+        assert_eq!(tlc.outbound_status(), seeded_status);
+        assert!(tlc.applied_flags.contains(AppliedFlags::REMOVE));
+    } else {
+        assert_eq!(tlc.outbound_status(), OutboundTlcStatus::RemoteRemoved);
+    }
     assert_eq!(
         node.store.get_attempt(payment_hash, 1).unwrap().status,
         if reused_attempt {
@@ -4033,6 +4101,338 @@ async fn test_excluded_local_announced_preserves_other_inflight_shards() {
         false,
     )
     .await;
+}
+
+#[tokio::test]
+async fn test_excluded_peer_failed_payer_tlc_fails_payer() {
+    for (close_flag, live) in [
+        (CloseFlags::UNCOOPERATIVE_LOCAL, false),
+        (CloseFlags::UNCOOPERATIVE_LOCAL, true),
+        (CloseFlags::UNCOOPERATIVE_REMOTE, false),
+    ] {
+        assert_excluded_payer_reconciliation_with(
+            close_flag,
+            live,
+            false,
+            false,
+            false,
+            false,
+            PeerRemoval::Failed,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn test_excluded_peer_fulfilled_payer_tlc_completes_payer() {
+    for (close_flag, live) in [
+        (CloseFlags::UNCOOPERATIVE_LOCAL, false),
+        (CloseFlags::UNCOOPERATIVE_LOCAL, true),
+        (CloseFlags::UNCOOPERATIVE_REMOTE, false),
+    ] {
+        assert_excluded_payer_reconciliation_with(
+            close_flag,
+            live,
+            false,
+            false,
+            false,
+            false,
+            PeerRemoval::Fulfilled,
+        )
+        .await;
+    }
+}
+
+#[test]
+fn test_excluded_peer_fulfilled_tlc_is_a_confirmed_payer_fulfill() {
+    use crate::fiber::onchain_tlc_reconcile::collect_onchain_confirmed_payer_tlcs;
+    let store = MockStore::new();
+    let mut state = empty_channel_state(gen_rand_sha256_hash());
+    state.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+    let preimage = gen_rand_sha256_hash();
+    let mut tlc = tlc_info(
+        TLCId::Offered(0),
+        TlcStatus::Outbound(OutboundTlcStatus::RemoveWaitAck),
+        payment_hash_for(preimage, HashAlgorithm::CkbHash),
+        HashAlgorithm::CkbHash,
+    );
+    tlc.attempt_id = Some(1);
+    tlc.removed_reason = Some(RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+        payment_preimage: preimage,
+    }));
+    state.tlc_state.add_offered_tlc(tlc.clone());
+    let snapshot = SettlementData {
+        local_amount: 1000,
+        remote_amount: 1000,
+        tlcs: vec![],
+    };
+    install_unit_snapshot(&mut state, &store, false, snapshot.clone());
+    let confirmed = collect_onchain_confirmed_payer_tlcs(&state, &store);
+    assert_eq!(confirmed.len(), 1);
+    assert_eq!(confirmed[0].preimage, preimage);
+
+    // A preimage that does not open the hash proves nothing, and a finished removal has
+    // nothing left to deliver.
+    let edits: [fn(&mut TlcInfo); 2] = [
+        |tlc| {
+            tlc.removed_reason = Some(RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+                payment_preimage: gen_rand_sha256_hash(),
+            }))
+        },
+        |tlc| tlc.applied_flags.insert(AppliedFlags::REMOVE),
+    ];
+    for edit in edits {
+        let mut edited = tlc.clone();
+        edit(&mut edited);
+        *state.tlc_state.get_mut(&TLCId::Offered(0)).unwrap() = edited;
+        assert!(collect_onchain_confirmed_payer_tlcs(&state, &store).is_empty());
+    }
+    *state.tlc_state.get_mut(&TLCId::Offered(0)).unwrap() = tlc.clone();
+
+    // Before the force close is confirmed there is no exclusion evidence.
+    state.state = ChannelState::Closed(CloseFlags::UNCOOPERATIVE_LOCAL);
+    assert!(collect_onchain_confirmed_payer_tlcs(&state, &store).is_empty());
+    state.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+
+    // Included in the confirmed commitment, the chain decides.
+    let mut included = settlement_tlc_for(&tlc);
+    included.tlc_id = included.tlc_id.flip();
+    install_unit_snapshot(
+        &mut state,
+        &store,
+        false,
+        SettlementData {
+            tlcs: vec![included],
+            ..snapshot
+        },
+    );
+    assert!(collect_onchain_confirmed_payer_tlcs(&state, &store).is_empty());
+}
+
+#[test]
+fn test_excluded_peer_failed_tlc_must_be_an_unfinished_payer_failure() {
+    use crate::fiber::onchain_tlc_reconcile::collect_onchain_excluded_tlcs;
+    let store = MockStore::new();
+    let mut state = empty_channel_state(gen_rand_sha256_hash());
+    state.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+    let mut tlc = tlc_info(
+        TLCId::Offered(0),
+        TlcStatus::Outbound(OutboundTlcStatus::RemoveWaitAck),
+        gen_rand_sha256_hash(),
+        HashAlgorithm::CkbHash,
+    );
+    tlc.attempt_id = Some(1);
+    tlc.removed_reason = Some(RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+        TlcErr::new(TlcErrorCode::HoldTlcTimeout),
+        &tlc.shared_secret,
+    )));
+    state.tlc_state.add_offered_tlc(tlc.clone());
+    let snapshot = SettlementData {
+        local_amount: 1000,
+        remote_amount: 1000,
+        tlcs: vec![],
+    };
+    install_unit_snapshot(&mut state, &store, false, snapshot.clone());
+    assert_eq!(collect_onchain_excluded_tlcs(&state, &store).len(), 1);
+
+    // A forwarded TLC keeps waiting for its chain outcome, a fulfill is no failure, a finished
+    // removal has nothing left to deliver, and a manual TLC has no payer.
+    let edits: [fn(&mut TlcInfo); 5] = [
+        |tlc| tlc.forwarding_tlc = Some((gen_rand_sha256_hash(), 0)),
+        |tlc| {
+            tlc.removed_reason = Some(RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+                payment_preimage: gen_rand_sha256_hash(),
+            }))
+        },
+        |tlc| tlc.applied_flags.insert(AppliedFlags::REMOVE),
+        |tlc| tlc.removed_confirmed_at = Some(1),
+        |tlc| tlc.attempt_id = None,
+    ];
+    for edit in edits {
+        let mut edited = tlc.clone();
+        edit(&mut edited);
+        *state.tlc_state.get_mut(&TLCId::Offered(0)).unwrap() = edited;
+        assert!(collect_onchain_excluded_tlcs(&state, &store).is_empty());
+    }
+
+    // Included in the confirmed commitment, it follows the normal on-chain resolution.
+    *state.tlc_state.get_mut(&TLCId::Offered(0)).unwrap() = tlc.clone();
+    let mut included = settlement_tlc_for(&tlc);
+    included.tlc_id = included.tlc_id.flip();
+    install_unit_snapshot(
+        &mut state,
+        &store,
+        false,
+        SettlementData {
+            tlcs: vec![included],
+            ..snapshot
+        },
+    );
+    assert!(collect_onchain_excluded_tlcs(&state, &store).is_empty());
+}
+
+/// An attempt an older version left inflight: its TLC sits on a force-closed channel, removed
+/// by the peer as `removal` says (`wrong_preimage`: a fulfill whose preimage does not open the
+/// hash). Returns the attempt's status after the node starts again.
+async fn settled_channel_attempt_after_startup_pass(
+    waiting: bool,
+    removal: PeerRemoval,
+    wrong_preimage: bool,
+) -> fiber_types::AttemptStatus {
+    use crate::fiber::graph::NetworkGraphStateStore;
+    use crate::fiber::payment::SendPaymentDataBuilder;
+    use fiber_types::{AttemptStatus, PaymentHopData, PaymentSession, PaymentStatus};
+
+    let mut node = NetworkNode::new().await;
+    let channel_id = gen_rand_sha256_hash();
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash = payment_hash_for(preimage, HashAlgorithm::CkbHash);
+    let mut state = empty_channel_state(channel_id);
+    state.state = ChannelState::Closed(if waiting {
+        CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT
+    } else {
+        CloseFlags::UNCOOPERATIVE_LOCAL
+    });
+    let mut tlc = tlc_info(
+        TLCId::Offered(0),
+        TlcStatus::Outbound(if removal == PeerRemoval::Untouched {
+            OutboundTlcStatus::Committed
+        } else {
+            OutboundTlcStatus::RemoveWaitAck
+        }),
+        payment_hash,
+        HashAlgorithm::CkbHash,
+    );
+    tlc.attempt_id = Some(1);
+    tlc.removed_reason = match removal {
+        PeerRemoval::Untouched => None,
+        PeerRemoval::Failed => Some(RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+            TlcErr::new(TlcErrorCode::HoldTlcTimeout),
+            &tlc.shared_secret,
+        ))),
+        PeerRemoval::Fulfilled => Some(RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+            payment_preimage: if wrong_preimage {
+                gen_rand_sha256_hash()
+            } else {
+                preimage
+            },
+        })),
+    };
+    state.tlc_state.add_offered_tlc(tlc);
+    state.funding_tx = Some(
+        TransactionBuilder::default()
+            .output(
+                CellOutput::new_builder()
+                    .capacity(100_000_000_000u64)
+                    .build(),
+            )
+            .output_data(ckb_types::packed::Bytes::default())
+            .build()
+            .data(),
+    );
+    let source = state.get_local_pubkey();
+    let target = gen_rand_fiber_public_key();
+    let mut session = PaymentSession {
+        request: SendPaymentDataBuilder::new(target, 1000, payment_hash)
+            .max_fee_amount(Some(100))
+            .build()
+            .unwrap(),
+        // As stored at creation: the current status comes from the attempts when loaded.
+        status: PaymentStatus::Created,
+        last_error: None,
+        last_error_code: None,
+        try_limit: 3,
+        created_at: 0,
+        last_updated_at: 0,
+        cached_attempts: vec![],
+    };
+    let mut attempt = session.new_attempt(
+        1,
+        source,
+        target,
+        vec![
+            PaymentHopData {
+                amount: 1000,
+                next_hop: Some(target),
+                funding_tx_hash: state
+                    .get_funding_transaction_outpoint()
+                    .unwrap()
+                    .tx_hash()
+                    .into(),
+                ..Default::default()
+            },
+            PaymentHopData {
+                amount: 1000,
+                ..Default::default()
+            },
+        ],
+    );
+    attempt.set_inflight_status();
+    attempt.try_limit = 1;
+    attempt.tried_times = 2;
+    session.append_attempt(attempt.clone());
+    state.sign_test_bootstrap_v2().expect("signed V2 fixture");
+    // Written while the node is down, as an older version left them; the start looks at them.
+    node.stop().await;
+    node.store.insert_payment_session(session);
+    node.store.insert_attempt(attempt);
+    node.store.insert_channel_actor_state(state);
+    node.start().await;
+    // A failed attempt may first send the session looking for another route.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !node
+            .store
+            .get_payment_session(payment_hash)
+            .unwrap()
+            .status
+            .is_final()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let status = node.store.get_attempt(payment_hash, 1).unwrap().status;
+    let session_status = node.store.get_payment_session(payment_hash).unwrap().status;
+    match status {
+        AttemptStatus::Failed => assert_eq!(session_status, PaymentStatus::Failed),
+        AttemptStatus::Success => assert_eq!(session_status, PaymentStatus::Success),
+        _ => {}
+    }
+    node.stop().await;
+    status
+}
+
+#[tokio::test]
+async fn test_startup_resolves_payer_attempt_stranded_on_settled_channel() {
+    use fiber_types::AttemptStatus;
+    for (removal, expected) in [
+        (PeerRemoval::Failed, AttemptStatus::Failed),
+        (PeerRemoval::Untouched, AttemptStatus::Failed),
+        // The peer's fulfill, never on chain, was paid to the peer by the confirmed commitment.
+        (PeerRemoval::Fulfilled, AttemptStatus::Success),
+    ] {
+        assert_eq!(
+            settled_channel_attempt_after_startup_pass(false, removal, false).await,
+            expected,
+            "{removal:?}"
+        );
+    }
+    // A fulfill whose preimage does not open the hash proves nothing, and a channel still
+    // waiting for settlement has its own path.
+    assert_eq!(
+        settled_channel_attempt_after_startup_pass(false, PeerRemoval::Fulfilled, true).await,
+        AttemptStatus::Inflight
+    );
+    assert_eq!(
+        settled_channel_attempt_after_startup_pass(true, PeerRemoval::Failed, false).await,
+        AttemptStatus::Inflight
+    );
 }
 
 #[tokio::test]

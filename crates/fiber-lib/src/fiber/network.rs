@@ -104,8 +104,9 @@ use crate::fiber::onchain_tlc_reconcile::{
     collect_onchain_fulfilled_tlcs, collect_onchain_payer_failures,
     collect_onchain_received_timeout_settled_tlcs, collect_onchain_timeout_settled_tlcs,
     confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs, onchain_fulfilled_preimage,
-    recover_shutdown_settlement_data_with_superseded, verify_and_select_settlement_data,
-    OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole,
+    payment_hash_matches, recover_shutdown_settlement_data_with_superseded, resolve_onchain_tlc,
+    verify_and_select_settlement_data, OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole,
+    OnChainTlcResolution,
 };
 use crate::fiber::payment::{
     PaymentActor, PaymentActorArguments, PaymentActorMessage, PaymentSessionExt, PaymentStartError,
@@ -407,6 +408,27 @@ fn funding_retry_delay(retry_count: u32) -> Duration {
     let factor = 1u64 << shift;
     let delay = FUNDING_RETRY_BASE_MILLIS.saturating_mul(factor);
     Duration::from_millis(delay.min(FUNDING_RETRY_MAX_MILLIS))
+}
+
+/// What a settled force-closed channel proves about a payer attempt stranded on it.
+enum SettledPayerOutcome {
+    Paid {
+        tlc_id: TLCId,
+        payment_hash: Hash256,
+        preimage: Hash256,
+    },
+    Failed {
+        reason: RemoveTlcReason,
+        local_error: TlcErr,
+        completion: PaymentTlcRemoveContext,
+    },
+}
+
+/// A force close whose on-chain settlement finished.
+fn is_settled_force_close(channel_state: ChannelState) -> bool {
+    matches!(channel_state, ChannelState::Closed(flags)
+        if flags.intersects(CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::UNCOOPERATIVE_REMOTE)
+            && !flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT))
 }
 
 fn should_reconcile_closed_channel_without_live_actor(channel_state: ChannelState) -> bool {
@@ -1213,6 +1235,9 @@ pub enum FiberActorCommand {
     DisconnectPeerForChannelOverflow(Hash256),
     // Check hold tlcs that have expired and need to be removed.
     CheckChannels,
+    // Resolve a payment attempt stranded on a force-closed channel that is already settled.
+    // Kept small (channel id and TLC id): every command carries the largest variant's size.
+    ResolveSettledChannelPayerTlc(Hash256, TLCId),
     // Timeout a hold tlc
     TimeoutHoldTlc(Hash256, Hash256, u64),
     // Settle tlc set by given a list of `(channel_id, tlc_id)`
@@ -3392,6 +3417,12 @@ where
                         .await;
                 }
             }
+            FiberActorCommand::ResolveSettledChannelPayerTlc(channel_id, tlc_id) => {
+                // Built in its own frame and boxed: the resolution awaits payment work, which
+                // would otherwise grow the command handler's future and stack frame.
+                self.resolve_settled_channel_payer_tlc_boxed(myself, state, channel_id, tlc_id)
+                    .await;
+            }
             FiberActorCommand::SettleHoldTlcSet(payment_hash) => {
                 self.settle_hold_tlc_set(myself, state, payment_hash);
             }
@@ -4978,6 +5009,171 @@ where
 
     fn settle_onchain_fulfilled_invoice(&self, payment_hash: Hash256) {
         SettleOnChainFulfilledInvoiceCommand::new(payment_hash, &self.store).run();
+    }
+
+    #[inline(never)]
+    fn resolve_settled_channel_payer_tlc_boxed<'a>(
+        &'a self,
+        myself: FiberActorRef,
+        state: &'a mut FiberActorState<S, C>,
+        channel_id: Hash256,
+        tlc_id: TLCId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.resolve_settled_channel_payer_tlc(myself, state, channel_id, tlc_id))
+    }
+
+    async fn resolve_settled_channel_payer_tlc(
+        &self,
+        myself: FiberActorRef,
+        state: &mut FiberActorState<S, C>,
+        channel_id: Hash256,
+        tlc_id: TLCId,
+    ) {
+        let Some((session_key, attempt_id, outcome)) =
+            self.settled_channel_payer_outcome(channel_id, tlc_id)
+        else {
+            return;
+        };
+        match Some(outcome) {
+            Some(SettledPayerOutcome::Paid {
+                tlc_id,
+                payment_hash,
+                preimage,
+            }) => {
+                if let Err(err) = self
+                    .reconcile_onchain_payer_tlc(
+                        state,
+                        channel_id,
+                        tlc_id,
+                        payment_hash,
+                        attempt_id,
+                        preimage,
+                    )
+                    .await
+                {
+                    warn!(
+                        "Could not complete attempt {} of payment {:?}: {}",
+                        attempt_id, payment_hash, err
+                    );
+                }
+            }
+            Some(SettledPayerOutcome::Failed {
+                reason,
+                local_error,
+                completion,
+            }) => {
+                // The completion finishes an exhausted session, as on the excluded-TLC
+                // path; the channel's receipt for it is a no-op once the channel is settled.
+                self.on_remove_tlc_event(
+                    myself,
+                    state,
+                    session_key,
+                    Some(attempt_id),
+                    reason,
+                    Some(local_error),
+                    Some(completion),
+                )
+                .await;
+            }
+            None => {}
+        }
+    }
+
+    /// A payer TLC left out of a force close's confirmed commitment is resolved while the channel
+    /// waits for settlement. An attempt an older version left inflight that way stays inflight
+    /// after the channel settles, and holds whatever the payment owes upstream. Once the channel
+    /// is settled, the TLC's own removal says where its amount went: the peer's fulfill paid the
+    /// peer, and anything else came back.
+    fn settled_channel_payer_outcome(
+        &self,
+        channel_id: Hash256,
+        tlc_id: TLCId,
+    ) -> Option<(PaymentSessionKey, u64, SettledPayerOutcome)> {
+        let channel = self.store.get_channel_actor_state(&channel_id)?;
+        if !is_settled_force_close(channel.state) {
+            return None;
+        }
+        let tlc = channel.tlc_state.offered_tlcs.tlcs.iter().find(|tlc| {
+            tlc.tlc_id == tlc_id
+                && tlc.forwarding_tlc.is_none()
+                && tlc.removed_confirmed_at.is_none()
+                && !tlc.applied_flags.contains(AppliedFlags::REMOVE)
+        })?;
+        let attempt_id = tlc.attempt_id?;
+        let session_key = tlc.session_key();
+        let session = self.store.get_payment_session(session_key)?;
+        if session.status.is_final() {
+            return None;
+        }
+        let attempt = self.store.get_attempt(session_key, attempt_id)?;
+        if attempt.is_failed() || attempt.is_success() {
+            return None;
+        }
+        let channel_outpoint = channel.get_funding_transaction_outpoint()?;
+        if !attempt.first_hop_channel_outpoint_eq(&channel_outpoint) {
+            return None;
+        }
+        let paid = match (
+            &tlc.removed_reason,
+            resolve_onchain_tlc(
+                &channel_id,
+                &self.store,
+                tlc.tlc_id,
+                tlc.payment_hash,
+                tlc.hash_algorithm,
+            ),
+        ) {
+            (_, OnChainTlcResolution::Fulfilled(preimage)) => Some(preimage),
+            // Never on chain: the confirmed commitment left it out, paying the peer.
+            (Some(RemoveTlcReason::RemoveTlcFulfill(fulfill)), OnChainTlcResolution::Unknown)
+                if payment_hash_matches(tlc, fulfill.payment_preimage) =>
+            {
+                Some(fulfill.payment_preimage)
+            }
+            // A fulfill whose preimage does not match proves nothing either way.
+            (Some(RemoveTlcReason::RemoveTlcFulfill(_)), OnChainTlcResolution::Unknown) => {
+                return None
+            }
+            _ => None,
+        };
+        let outcome = match paid {
+            Some(preimage) => {
+                info!(
+                    "Completing attempt {} of payment {:?}: its TLC {:?} on settled channel {:?} was paid",
+                    attempt_id, tlc.payment_hash, tlc.tlc_id, channel_id
+                );
+                SettledPayerOutcome::Paid {
+                    tlc_id: tlc.tlc_id,
+                    payment_hash: tlc.payment_hash,
+                    preimage,
+                }
+            }
+            None => {
+                info!(
+                    "Failing attempt {} of payment {:?}: its TLC {:?} on settled channel {:?} was never paid",
+                    attempt_id, tlc.payment_hash, tlc.tlc_id, channel_id
+                );
+                SettledPayerOutcome::Failed {
+                    reason: RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+                        TlcErr::new(TlcErrorCode::PermanentChannelFailure),
+                        &tlc.shared_secret,
+                    )),
+                    local_error: TlcErr::new_channel_fail(
+                        TlcErrorCode::PermanentChannelFailure,
+                        channel.get_local_pubkey(),
+                        channel_outpoint.clone(),
+                        None,
+                    ),
+                    completion: PaymentTlcRemoveContext {
+                        channel_id,
+                        tlc_id: tlc.tlc_id,
+                        channel_outpoint,
+                        tried_times: attempt.tried_times,
+                    },
+                }
+            }
+        };
+        Some((session_key, attempt_id, outcome))
     }
 
     fn retry_hold_tlc_sets(&self, myself: &FiberActorRef) {
@@ -9189,6 +9385,29 @@ where
                         .iter()
                         .filter_map(|(tlc, _)| tlc.attempt_id.map(|_| tlc.session_key())),
                 );
+            }
+            if is_settled_force_close(channel_actor_state.state) {
+                // A settled channel can no longer settle a payer TLC it still lists; the
+                // attempt is resolved from what the TLC's removal and the chain say.
+                for tlc in channel_actor_state
+                    .tlc_state
+                    .offered_tlcs
+                    .tlcs
+                    .iter()
+                    .filter(|tlc| {
+                        tlc.forwarding_tlc.is_none()
+                            && tlc.removed_confirmed_at.is_none()
+                            && !tlc.applied_flags.contains(AppliedFlags::REMOVE)
+                    })
+                {
+                    if tlc.attempt_id.is_some() {
+                        let _ = self.network.send_message(FiberActorMessage::new_command(
+                            FiberActorCommand::ResolveSettledChannelPayerTlc(
+                                channel_id, tlc.tlc_id,
+                            ),
+                        ));
+                    }
+                }
             }
             if matches!(channel_actor_state.state, ChannelState::Closed(_)) {
                 // A receipt can retire the source before a persisted payment retry's timer runs.

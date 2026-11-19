@@ -445,6 +445,7 @@ pub(crate) fn collect_onchain_confirmed_payer_tlcs(
     store: &impl ChannelActorStateStore,
 ) -> Vec<OnChainConfirmedPayerTlc> {
     let channel_id = state.get_id();
+    let snapshot_tlc_ids = confirmed_snapshot_tlc_ids(state, store);
     state
         .tlc_state
         .offered_tlcs
@@ -459,7 +460,22 @@ pub(crate) fn collect_onchain_confirmed_payer_tlcs(
             {
                 return None;
             }
-            let preimage = onchain_fulfilled_preimage(&channel_id, store, tlc)?;
+            let preimage = match (onchain_fulfilled_preimage(&channel_id, store, tlc), reason) {
+                (Some(preimage), _) => preimage,
+                // A TLC leaves a commitment only through its removal, so a confirmed commitment
+                // without the peer's uncommitted fulfill paid the peer: the payment succeeded.
+                (None, RemoveTlcReason::RemoveTlcFulfill(fulfill))
+                    if tlc.removed_confirmed_at.is_none()
+                        && !tlc.applied_flags.contains(AppliedFlags::REMOVE)
+                        && snapshot_tlc_ids
+                            .as_ref()
+                            .is_some_and(|included| !included.contains(&tlc.tlc_id))
+                        && payment_hash_matches(tlc, fulfill.payment_preimage) =>
+                {
+                    fulfill.payment_preimage
+                }
+                _ => return None,
+            };
             if matches!(reason, RemoveTlcReason::RemoveTlcFulfill(fulfill) if preimage != fulfill.payment_preimage) {
                 warn!(
                     "Skipping payer TLC {:?} in channel {:?}: local fulfill preimage does not match on-chain preimage",
@@ -476,6 +492,11 @@ pub(crate) fn collect_onchain_confirmed_payer_tlcs(
             })
         })
         .collect()
+}
+
+pub(crate) fn payment_hash_matches(tlc: &TlcInfo, preimage: Hash256) -> bool {
+    let hash: Hash256 = tlc.hash_algorithm.hash(preimage).into();
+    hash == tlc.payment_hash
 }
 
 fn is_uncommitted_payer_failure(tlc: &TlcInfo) -> bool {
@@ -516,22 +537,21 @@ pub(crate) fn confirm_onchain_payer_fulfill(
     true
 }
 
-/// Offered updates excluded by a confirmed force close can no longer be paid on this channel.
-/// A missing snapshot or the synthetic zero-valued revocation scope is not exclusion evidence.
-pub(crate) fn collect_onchain_excluded_tlcs(
+/// The local ids of the TLCs a confirmed force close's verified snapshot includes, when that
+/// snapshot can prove which offered TLCs it leaves out. A missing snapshot or the synthetic
+/// zero-valued revocation scope is not exclusion evidence.
+fn confirmed_snapshot_tlc_ids(
     state: &ChannelActorState,
     store: &impl ChannelActorStateStore,
-) -> Vec<OnChainTimeoutSettledTlc> {
+) -> Option<Vec<TLCId>> {
     // This state is entered only after the force-close transaction is confirmed.
     // Together with its verified snapshot it proves exclusion, independently of
     // whether the peer has withdrawn its remaining commitment balance cells.
     if !state.is_waiting_onchain_settlement() {
-        return vec![];
+        return None;
     }
     // A missing or mismatched shutdown snapshot cannot prove exclusion.
-    let Some(record) = state.load_shutdown_settlement_record(store) else {
-        return vec![];
-    };
+    let record = state.load_shutdown_settlement_record(store)?;
     // Zero amounts identify the synthetic revocation scope, not a real snapshot.
     if (record.settlement_data.local_amount == 0 && record.settlement_data.remote_amount == 0)
         // Revocation data describes the peer's commitments, never our local commitment.
@@ -543,8 +563,33 @@ pub(crate) fn collect_onchain_excluded_tlcs(
                 })
             }))
     {
-        return vec![];
+        return None;
     }
+    Some(
+        record
+            .settlement_data
+            .tlcs
+            .iter()
+            .map(|included| {
+                if record.for_remote {
+                    included.tlc_id
+                } else {
+                    included.tlc_id.flip()
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Offered updates excluded by a confirmed force close can no longer be paid on this channel.
+/// A missing snapshot or the synthetic zero-valued revocation scope is not exclusion evidence.
+pub(crate) fn collect_onchain_excluded_tlcs(
+    state: &ChannelActorState,
+    store: &impl ChannelActorStateStore,
+) -> Vec<OnChainTimeoutSettledTlc> {
+    let Some(included) = confirmed_snapshot_tlc_ids(state, store) else {
+        return vec![];
+    };
     state
         .tlc_state
         .offered_tlcs
@@ -552,23 +597,17 @@ pub(crate) fn collect_onchain_excluded_tlcs(
         .iter()
         .filter(|tlc| {
             // Only uncommitted outgoing updates are candidates for this failure path.
-            tlc.outbound_status() == OutboundTlcStatus::LocalAnnounced
+            let uncommitted_add = tlc.outbound_status() == OutboundTlcStatus::LocalAnnounced
                 // Do not apply failure again to a TLC already being removed.
-                && tlc.removed_reason.is_none()
+                && tlc.removed_reason.is_none();
+            // A payer TLC the peer failed is final once the confirmed commitment excludes it,
+            // and its removal handshake will never complete to tell the payment session.
+            (uncommitted_add || is_uncommitted_payer_failure(tlc))
                 // A confirmed removal has no remaining effects to reconcile here.
                 && tlc.removed_confirmed_at.is_none()
         })
-        .filter(|tlc| {
-            // Included TLCs must follow normal on-chain resolution, even if LocalAnnounced.
-            !record.settlement_data.tlcs.iter().any(|included| {
-                let local_id = if record.for_remote {
-                    included.tlc_id
-                } else {
-                    included.tlc_id.flip()
-                };
-                local_id == tlc.tlc_id
-            })
-        })
+        // Included TLCs must follow normal on-chain resolution, even if LocalAnnounced.
+        .filter(|tlc| !included.contains(&tlc.tlc_id))
         .map(|tlc| OnChainTimeoutSettledTlc {
             upstream_tlc_key: tlc.upstream_tlc_key,
             tlc_id: tlc.tlc_id,
