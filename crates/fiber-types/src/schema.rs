@@ -50,6 +50,13 @@ pub const CHANNEL_OPEN_RECORD_PREFIX: u8 = 201;
 pub const TENANT_CHANNEL_OPENING_PREFIX: u8 = 202;
 /// Original keys and bytes of safely retired V1 records; never loaded by the V2 runtime.
 pub const ARCHIVED_V1_PREFIX: u8 = 240;
+
+// Prefixes 176..=183 (0xb0..=0xb7) are reserved for data the Cellula LSP line adds on
+// top of upstream. Upstream uses 0..=97, 192..=202, 224..=234, 240..=242 and 255 (on
+// lsp-support c04dc087 and on develop), so this block stays clear of both. Every key
+// this line adds, in the root store or in a namespaced store, starts with a byte from
+// this block. No migration and no version stamp go with it: these rows are only read
+// by this line. Allocation: 176 node side fixes, 177..=179 LSP service and config.
 #[cfg(feature = "watchtower")]
 mod watchtower {
     pub const WATCHTOWER_CHANNEL_PREFIX: u8 = 224;
