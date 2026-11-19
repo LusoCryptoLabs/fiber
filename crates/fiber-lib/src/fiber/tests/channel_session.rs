@@ -1216,6 +1216,108 @@ async fn test_v2_external_funding_response_replay_is_phase_and_witness_bound() {
     task.await.unwrap();
 }
 
+/// The same bounds for a channel this node funded from its own wallet: either side that
+/// answered second replays only its saved witnesses, only once both commitments are held,
+/// and never a conflicting set.
+#[tokio::test]
+async fn test_v2_wallet_funding_response_replay_is_phase_and_witness_bound() {
+    use ckb_types::prelude::Unpack;
+    let (a, b, id) = create_nodes_with_established_channel(100000000000, 11800000000, false).await;
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
+        .await
+        .unwrap();
+    let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
+    let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), MockStore::new(), None);
+    for mode in [
+        "same",
+        "placeholder",
+        "acceptor",
+        "conflict",
+        "early",
+        "no_history",
+        "first_sender",
+        "ready",
+    ] {
+        let mut state = a.get_channel_actor_state(id);
+        state.network = Some(network.clone().into());
+        assert!(!state.ephemeral_config.external_funding.enabled);
+        state.state =
+            ChannelState::AwaitingChannelReady(fiber_types::AwaitingChannelReadyFlags::empty());
+        let mut witnesses: Vec<Vec<u8>> = state
+            .funding_tx
+            .as_ref()
+            .unwrap()
+            .witnesses()
+            .into_iter()
+            .map(|w| w.unpack())
+            .collect();
+        match mode {
+            "placeholder" => witnesses = vec![Vec::new()],
+            "acceptor" => state.is_acceptor = true,
+            "conflict" => witnesses = vec![vec![77; 65]],
+            "early" => {
+                state.state = ChannelState::SigningCommitment(SigningCommitmentFlags::empty())
+            }
+            "no_history" => state.latest_commitment_transaction = None,
+            // The side that sent first is waiting for the peer, not answering it.
+            "first_sender" => {
+                let (local, remote) = (state.to_local_amount, state.to_remote_amount);
+                state.to_local_amount = remote;
+                state.to_remote_amount = local;
+            }
+            "ready" => state.state = ChannelState::ChannelReady,
+            _ => {}
+        }
+        let before = bincode::serialize(&state.core).unwrap();
+        let result = actor
+            .handle_peer_message(
+                &myself,
+                &mut state,
+                FiberChannelMessage::TxSignatures(crate::fiber::types::TxSignatures {
+                    channel_id: id,
+                    witnesses,
+                }),
+            )
+            .await;
+        assert_eq!(
+            result.is_ok(),
+            matches!(mode, "same" | "placeholder" | "acceptor"),
+            "{mode}: {result:?}"
+        );
+        assert_eq!(
+            bincode::serialize(&state.core).unwrap(),
+            before,
+            "replay must not mutate funding or signing state"
+        );
+        capture_barrier(&network, id).await;
+        let frames = take_wire_messages(&captured);
+        if result.is_ok() {
+            assert_eq!(frames.len(), 1);
+            let FiberMessage::ChannelNormalOperation(FiberChannelMessage::TxSignatures(reply)) =
+                &frames[0].message
+            else {
+                panic!("expected cached TxSignatures")
+            };
+            let cached: Vec<Vec<u8>> = state
+                .funding_tx
+                .as_ref()
+                .unwrap()
+                .witnesses()
+                .into_iter()
+                .map(|w| w.unpack())
+                .collect();
+            assert_eq!(reply.witnesses, cached);
+        } else {
+            assert!(frames.is_empty());
+        }
+    }
+    myself.stop(None);
+    handle.await.unwrap();
+    network.stop(None);
+    task.await.unwrap();
+}
+
 #[tokio::test]
 async fn test_closed_local_add_waits_for_durable_payment_receipt() {
     let (mut a, mut b, id) =

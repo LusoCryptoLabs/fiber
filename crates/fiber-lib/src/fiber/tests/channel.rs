@@ -15335,3 +15335,117 @@ async fn test_refused_force_close_lands_after_a_restart() {
 async fn test_refused_cooperative_close_lands_after_a_restart() {
     refused_close_lands_after_a_restart(false).await;
 }
+
+/// A V2 channel funded by the node's own wallet (not external funding): the TxSignatures one
+/// side sends are lost and the other side restarts in AwaitingTxSignatures. After the reconnect
+/// both reach ChannelReady and a payment goes through.
+#[tokio::test]
+async fn test_v2_lost_tx_signatures_then_restart_reaches_ready() {
+    init_tracing();
+    for lost_from_acceptor in [false, true] {
+        let [mut node_a, mut node_b] = NetworkNode::new_n_interconnected_nodes().await;
+        let open = call!(node_a.network_actor, |reply| {
+            NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
+                OpenChannelCommand {
+                    pubkey: node_b.pubkey,
+                    public: false,
+                    one_way: false,
+                    shutdown_script: None,
+                    funding_amount: 100000000000,
+                    funding_udt_type_script: None,
+                    commitment_fee_rate: None,
+                    commitment_delay_epoch: None,
+                    funding_fee_rate: None,
+                    tlc_expiry_delta: None,
+                    tlc_min_value: None,
+                    tlc_fee_proportional_millionths: None,
+                    max_tlc_number_in_flight: None,
+                    max_tlc_value_in_flight: None,
+                },
+                reply,
+            ))
+        })
+        .expect("node_a alive")
+        .expect("open channel");
+        node_b
+            .expect_event(|event| {
+                matches!(event, NetworkServiceEvent::ChannelPendingToBeAccepted(pubkey, _) if *pubkey == node_a.pubkey)
+            })
+            .await;
+        // The TxSignatures of one side never arrive.
+        let (sender, receiver) = if lost_from_acceptor {
+            (&node_b, &node_a)
+        } else {
+            (&node_a, &node_b)
+        };
+        let accept = call!(node_b.network_actor, |reply| {
+            NetworkActorMessage::new_command(FiberActorCommand::AcceptChannel(
+                AcceptChannelCommand {
+                    temp_channel_id: open.channel_id,
+                    funding_amount: 11800000000,
+                    shutdown_script: None,
+                    max_tlc_number_in_flight: None,
+                    max_tlc_value_in_flight: None,
+                    min_tlc_value: None,
+                    tlc_fee_proportional_millionths: None,
+                    tlc_expiry_delta: None,
+                },
+                reply,
+            ))
+        })
+        .expect("node_b alive")
+        .expect("accept channel");
+        let channel_id = accept.new_channel_id;
+        sender
+            .hold_next_fiber_messages(
+                receiver.pubkey,
+                channel_id,
+                TestFiberMessageKind::TxSignatures,
+                1,
+            )
+            .await;
+        sender.wait_for_held_fiber_messages(1).await;
+        sender.discard_held_fiber_messages().await;
+        let receiver_state = receiver.get_channel_actor_state(channel_id);
+        assert!(
+            matches!(
+                receiver_state.state,
+                ChannelState::AwaitingTxSignatures(_) | ChannelState::SigningCommitment(_)
+            ),
+            "the side that lost the TxSignatures waits for them: {:?}",
+            receiver_state.state
+        );
+        // That side restarts, and the peers reconnect.
+        if lost_from_acceptor {
+            node_a.restart().await;
+            node_a.connect_to(&mut node_b).await;
+        } else {
+            node_b.restart().await;
+            node_b.connect_to(&mut node_a).await;
+        }
+        let ready = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let a = node_a.get_channel_actor_state(channel_id).state;
+                let b = node_b.get_channel_actor_state(channel_id).state;
+                if matches!(a, ChannelState::ChannelReady)
+                    && matches!(b, ChannelState::ChannelReady)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(
+            ready.is_ok(),
+            "both sides reach ChannelReady (lost from acceptor: {lost_from_acceptor}): A={:?}, B={:?}",
+            node_a.get_channel_actor_state(channel_id).state,
+            node_b.get_channel_actor_state(channel_id).state
+        );
+        let payment = node_a
+            .send_payment_keysend(&node_b, 1000, false)
+            .await
+            .expect("pay");
+        node_a.wait_until_success(payment.payment_hash).await;
+    }
+}

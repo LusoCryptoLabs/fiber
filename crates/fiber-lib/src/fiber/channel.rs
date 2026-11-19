@@ -861,18 +861,25 @@ where
                 // This means that the tx_signature procedure is now completed. Just change state,
                 // and exit.
 
+                // Who may answer a replayed TxSignatures from here: the external funding opener
+                // once its signed transaction is in, or either side of a channel this node funded
+                // from its own wallet (the peer sent first and restarted before our answer came).
+                let replay_side = if state.ephemeral_config.external_funding.enabled {
+                    state.ephemeral_config.external_funding.signed_submitted
+                        && state
+                            .ephemeral_config
+                            .external_funding
+                            .funding_lock_script
+                            .is_some()
+                        && !state.is_acceptor
+                } else {
+                    true
+                };
                 if state.session.incoming.is_some()
                     && state.session.outgoing.is_some()
                     && matches!(state.state, ChannelState::AwaitingChannelReady(_))
                     && state.latest_commitment_transaction.is_some()
-                    && state.ephemeral_config.external_funding.enabled
-                    && state.ephemeral_config.external_funding.signed_submitted
-                    && state
-                        .ephemeral_config
-                        .external_funding
-                        .funding_lock_script
-                        .is_some()
-                    && !state.is_acceptor
+                    && replay_side
                     && !state.should_local_send_tx_signatures_first()
                 {
                     let funding_tx = state.funding_tx.as_ref().ok_or_else(|| {
@@ -890,7 +897,7 @@ where
                             ));
                         }
                     }
-                    // The acceptor may have missed our response; replay only already saved witnesses.
+                    // The peer may have missed our response; replay only already saved witnesses.
                     state.send_message_to_peer(FiberMessage::tx_signatures(TxSignatures {
                         channel_id: state.id,
                         witnesses: funding_tx
