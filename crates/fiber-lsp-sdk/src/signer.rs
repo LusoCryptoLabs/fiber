@@ -1440,7 +1440,14 @@ impl<S: SignerStore> ChannelSigner<S> {
                         SignerError::CorruptStore("missing signing store version".to_string())
                     })?;
                 match version {
-                    6 => decode(bytes)?,
+                    6 => match decoded_get(bytes) {
+                        Some(state) => state,
+                        None => {
+                            let state = decode_signing_state(bytes)?;
+                            decoded_put(bytes.to_vec(), state.clone());
+                            state
+                        }
+                    },
                     other => return Err(SignerError::UnsupportedStoreVersion(other)),
                 }
             }
@@ -1454,14 +1461,20 @@ impl<S: SignerStore> ChannelSigner<S> {
         expected: Option<&[u8]>,
         state: &StoredSigningState,
     ) -> Result<bool, SignerError> {
-        self.store
+        let bytes = encode(state)?;
+        let stored = self
+            .store
             .compare_and_swap(
                 &signing_state_store_key(self.channel_key_id),
                 expected,
-                &encode(state)?,
+                &bytes,
             )
             .await
-            .map_err(store_error)
+            .map_err(store_error)?;
+        if stored {
+            decoded_put(bytes, state.clone());
+        }
+        Ok(stored)
     }
 
     pub(crate) async fn load_binding(&self) -> Result<Option<ChannelBinding>, SignerError> {
@@ -1651,6 +1664,47 @@ fn transaction_pays_script(
         .outputs()
         .into_iter()
         .any(|output| output.lock().as_slice() == script.as_slice())
+}
+
+/// Signing states already decoded, by their exact stored bytes. Decoding one rebuilds a MuSig2
+/// key aggregation and parses the nonces of every record it keeps, so its cost grows with the
+/// channel's history, and a request loads the state several times. The same bytes always decode
+/// to the same state, so a state is decoded again only when its bytes change. A few, for the few
+/// channels one process signs for.
+type DecodedStates = Vec<(Vec<u8>, StoredSigningState)>;
+static DECODED: std::sync::LazyLock<std::sync::Mutex<DecodedStates>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+#[cfg(not(test))]
+const DECODED_KEPT: usize = 8;
+// Tests may share one process and the cache: room enough that none evicts another's.
+#[cfg(test)]
+const DECODED_KEPT: usize = 1 << 12;
+
+#[cfg(test)]
+thread_local! {
+    static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn decode_signing_state(bytes: &[u8]) -> Result<StoredSigningState, SignerError> {
+    #[cfg(test)]
+    DECODES.with(|count| count.set(count.get() + 1));
+    decode(bytes)
+}
+
+fn decoded_get(bytes: &[u8]) -> Option<StoredSigningState> {
+    let kept = DECODED.lock().ok()?;
+    kept.iter()
+        .find(|(kept_bytes, _)| kept_bytes.as_slice() == bytes)
+        .map(|(_, state)| state.clone())
+}
+
+fn decoded_put(bytes: Vec<u8>, state: StoredSigningState) {
+    // A lock that cannot be taken only costs the next load its decode.
+    if let Ok(mut kept) = DECODED.lock() {
+        kept.retain(|(kept_bytes, _)| *kept_bytes != bytes);
+        kept.insert(0, (bytes, state));
+        kept.truncate(DECODED_KEPT);
+    }
 }
 
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, SignerError> {
@@ -2007,5 +2061,74 @@ mod tests {
             sign_test_content(&new, musig2_commitment(&new, &new_nonce, 2)).await,
             Err(SignerError::RestoredFromBackup)
         );
+    }
+
+    #[test]
+    fn a_decoded_state_is_served_only_for_its_exact_bytes() {
+        let first = StoredSigningState::default();
+        let first_bytes = encode(&first).unwrap();
+        let second = StoredSigningState {
+            revision: 7,
+            ..Default::default()
+        };
+        let second_bytes = encode(&second).unwrap();
+        assert_ne!(first_bytes, second_bytes);
+        decoded_put(first_bytes.clone(), first);
+        assert_eq!(
+            encode(&decoded_get(&first_bytes).unwrap()).unwrap(),
+            first_bytes
+        );
+        // Other bytes, even of the same channel one revision on, are never served the old state.
+        assert!(decoded_get(&second_bytes).is_none());
+        decoded_put(second_bytes.clone(), second);
+        assert_eq!(decoded_get(&second_bytes).unwrap().revision, 7);
+        assert_eq!(decoded_get(&first_bytes).unwrap().revision, 0);
+    }
+
+    #[test]
+    fn the_cache_keeps_a_few_states() {
+        for revision in 0..(DECODED_KEPT as u64 + 3) {
+            let state = StoredSigningState {
+                revision: 1000 + revision,
+                ..Default::default()
+            };
+            decoded_put(encode(&state).unwrap(), state);
+        }
+        assert!(DECODED.lock().unwrap().len() <= DECODED_KEPT);
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_state_is_decoded_once() {
+        let f = crate::commitment_tests::Fixture::new(false).await;
+        f.sign(false, 0, f.opening()).await;
+        f.sign(false, 1, f.opening()).await;
+        let bytes = f
+            .store
+            .get(&signing_state_store_key(f.signer.channel_key_id()))
+            .await
+            .unwrap()
+            .unwrap();
+        let before = DECODES.with(|count| count.get());
+        for _ in 0..5 {
+            let (_, loaded) = f.signer.load_signing_state().await.unwrap();
+            assert_eq!(encode(&loaded).unwrap(), bytes);
+        }
+        f.signer.recovery_records().await.unwrap();
+        assert_eq!(
+            DECODES.with(|count| count.get()),
+            before,
+            "served from what the store wrote, never decoded again"
+        );
+        // The cached state is the stored one, populated.
+        let cached = decoded_get(&bytes).expect("the store caches the state it wrote");
+        assert!(!cached
+            .commitment
+            .as_ref()
+            .unwrap()
+            .lifecycle
+            .commitments
+            .is_empty());
+        let fresh: StoredSigningState = decode(&bytes).unwrap();
+        assert_eq!(encode(&fresh).unwrap(), bytes);
     }
 }
