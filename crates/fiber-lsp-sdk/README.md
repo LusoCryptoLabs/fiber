@@ -117,6 +117,19 @@ Pool exhaustion also fails closed: do not recycle a nonce or synthesize local
 secret material to continue. Keep follow-up material available while driving
 signing requests; availability while a signer is offline is not guaranteed.
 
+## Restoring a store from a backup
+
+A backup older than the last state shows as unused a nonce that already signed
+after the backup was made. Signing other content with it reveals the channel's
+funding key. After restoring a store from any copy, call
+`RootSigner::mark_restored_from_backup` once, before opening channels. From then
+on every channel already in the store refuses each MuSig2 partial signature
+(commitment, revocation, cooperative close, announcement) with
+`SignerError::RestoredFromBackup`. `ChannelSigner::restored_from_backup` reports
+it. Single-key on-chain claims still sign, so the wallet can publish a fully
+signed commitment and take its funds out alone. Channels created after the call
+sign normally; marking again after a later restore stops them too.
+
 ## Client-side verification flow
 
 ```text

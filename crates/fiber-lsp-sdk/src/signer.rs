@@ -23,6 +23,11 @@ const DERIVATION_VERSION: u16 = 1;
 const METADATA_KEY: &[u8] = b"fiber-lsp-sdk/signer/metadata";
 const CHANNEL_KEY_PREFIX: &[u8] = b"fiber-lsp-sdk/signer/channel/";
 const SIGNING_STATE_PREFIX: &[u8] = b"fiber-lsp-sdk/signer/signing-state/";
+/// Random value written each time the store is marked restored from a backup.
+const RESTORE_EPOCH_KEY: &[u8] = b"fiber-lsp-sdk/signer/restore-epoch";
+/// Restore epoch current when a channel was created; a channel without the current one is
+/// treated as restored.
+const CREATED_SINCE_RESTORE_PREFIX: &[u8] = b"fiber-lsp-sdk/signer/created-since-restore/";
 const MAX_ALLOCATION_ATTEMPTS: usize = 16;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -214,6 +219,23 @@ impl<S: SignerStore> RootSigner<S> {
                 .await
                 .map_err(store_error)?;
             if inserted {
+                // A channel created after a restore never signed from an older copy. Written
+                // after the record, so an interrupted creation leaves the channel refusing
+                // MuSig2 rather than exempting an existing one.
+                if let Some(epoch) = self
+                    .store
+                    .get(RESTORE_EPOCH_KEY)
+                    .await
+                    .map_err(store_error)?
+                {
+                    self.store
+                        .put(
+                            &prefixed_channel_key(CREATED_SINCE_RESTORE_PREFIX, channel_key_id),
+                            &epoch,
+                        )
+                        .await
+                        .map_err(store_error)?;
+                }
                 return Ok(ChannelSigner {
                     channel_key_id,
                     key_material,
@@ -224,6 +246,25 @@ impl<S: SignerStore> RootSigner<S> {
         Err(SignerError::Random(
             "failed to allocate a unique channel key id".to_string(),
         ))
+    }
+
+    /// Mark this store as restored from a backup. Call it once after every restore, before
+    /// opening any channel.
+    ///
+    /// A copy older than the last state shows as unused a MuSig2 nonce that already signed
+    /// after the copy was made. Signing different content with that nonce reveals the
+    /// channel's funding key. After this call every channel already in the store refuses each
+    /// MuSig2 partial signature (commitment, revocation, cooperative close, announcement) with
+    /// [`SignerError::RestoredFromBackup`]. On-chain claims signed with a single key still
+    /// work, so the wallet can publish a fully signed commitment and take its funds out alone.
+    /// Channels created after this call sign normally, until the store is marked again.
+    pub async fn mark_restored_from_backup(&self) -> Result<(), SignerError> {
+        let mut epoch = [0u8; 32];
+        getrandom::fill(&mut epoch).map_err(|error| SignerError::Random(error.to_string()))?;
+        self.store
+            .put(RESTORE_EPOCH_KEY, &epoch)
+            .await
+            .map_err(store_error)
     }
 
     /// Reopen a previously created channel signer.
@@ -500,6 +541,40 @@ impl<S: SignerStore> ChannelSigner<S> {
         }
     }
 
+    /// Whether this channel existed when the store was last marked with
+    /// [`RootSigner::mark_restored_from_backup`]. Such a channel gives no MuSig2 signature.
+    pub async fn restored_from_backup(&self) -> Result<bool, SignerError> {
+        let Some(epoch) = self
+            .store
+            .get(RESTORE_EPOCH_KEY)
+            .await
+            .map_err(store_error)?
+        else {
+            return Ok(false);
+        };
+        let created = self
+            .store
+            .get(&prefixed_channel_key(
+                CREATED_SINCE_RESTORE_PREFIX,
+                self.channel_key_id,
+            ))
+            .await
+            .map_err(store_error)?;
+        Ok(created.as_deref() != Some(epoch.as_slice()))
+    }
+
+    async fn refuse_musig2_if_restored(
+        &self,
+        content: &ChannelSigningContent,
+    ) -> Result<(), SignerError> {
+        if matches!(content, ChannelSigningContent::Musig2(_))
+            && self.restored_from_backup().await?
+        {
+            return Err(SignerError::RestoredFromBackup);
+        }
+        Ok(())
+    }
+
     async fn persist_binding(&self, binding: ChannelBinding) -> Result<(), SignerError> {
         loop {
             let encoded = self
@@ -549,6 +624,7 @@ impl<S: SignerStore> ChannelSigner<S> {
         &self,
         content: ChannelSigningContent,
     ) -> Result<SigningData, SignerError> {
+        self.refuse_musig2_if_restored(&content).await?;
         let binding = self
             .load_binding()
             .await?
@@ -1209,6 +1285,9 @@ impl<S: SignerStore> ChannelSigner<S> {
         if prepared.channel_key_id != self.channel_key_id {
             return Err(SignerError::PreparedForAnotherChannel);
         }
+        // Every MuSig2 signature passes here; checked again in case the store was marked
+        // restored after the request was prepared.
+        self.refuse_musig2_if_restored(&prepared.content).await?;
         validate_signing_content(&prepared.content)?;
         let signing_message = prepared.content.signing_message();
         let canonical_content = prepared.content.canonical_bytes();
@@ -1757,5 +1836,164 @@ mod tests {
             )
             .await
             .is_err());
+    }
+
+    fn musig2_commitment(
+        signer: &ChannelSigner<MemoryStore>,
+        nonce: &PubNonce,
+        version: u32,
+    ) -> ChannelSigningContent {
+        use ckb_types::prelude::*;
+        let remote = InMemorySigner::generate_from_seed(b"restored remote");
+        let keys = [
+            signer.key_material.funding_key.pubkey(),
+            remote.funding_key.pubkey(),
+        ];
+        let peer = SecNonceBuilder::new([82; 32])
+            .with_seckey(&remote.funding_key)
+            .build();
+        let transaction = ckb_types::packed::Transaction::new_builder()
+            .raw(
+                ckb_types::packed::RawTransaction::new_builder()
+                    .version(version)
+                    .build(),
+            )
+            .build();
+        ChannelSigningContent::Musig2(Musig2SigningContent {
+            v2: Some(V2NonceBinding {
+                channel_id: Hash256::from([4; 32]),
+                owner: keys[1],
+                public_nonce: nonce.clone(),
+            }),
+            slot: slot(NoncePurpose::Commitment),
+            commitment_counter: None,
+            key_agg_ctx: KeyAggContext::new(keys).unwrap(),
+            agg_nonce: AggNonce::sum([nonce.clone(), peer.public_nonce()]),
+            content: Musig2SignableContent::CommitmentTransaction(transaction),
+        })
+    }
+
+    async fn sign_test_content(
+        signer: &ChannelSigner<MemoryStore>,
+        content: ChannelSigningContent,
+    ) -> Result<ChannelSignature, SignerError> {
+        let (_, state) = signer.load_signing_state().await?;
+        let canonical = content.canonical_bytes();
+        let data = SigningData {
+            channel_key_id: signer.channel_key_id(),
+            state_revision: state.revision,
+            review: SigningReview {
+                intent: content.intent(),
+                commitment_counter: None,
+                commitment_number: Some(2),
+                signing_message: content.signing_message(),
+                content_hash: content.content_hash(&canonical).unwrap(),
+                canonical_content: canonical,
+                warnings: vec![],
+            },
+            content,
+        };
+        signer.sign_inner(data, None).await
+    }
+
+    #[tokio::test]
+    async fn a_restored_signer_gives_no_musig2_signature_on_its_channels() {
+        let root_key = || RootKey::import([29; 32]).unwrap();
+        let store = MemoryStore::default();
+        let root = RootSigner::create(root_key(), store.clone()).await.unwrap();
+        let live = root.create_channel().await.unwrap();
+        let nonce = live
+            .get_musig2_nonce(slot(NoncePurpose::Commitment))
+            .await
+            .unwrap()
+            .public_nonce;
+        // The backup the wallet keeps: the nonce is still unused in it.
+        let backup = store.snapshot().unwrap();
+        let first = sign_test_content(&live, musig2_commitment(&live, &nonce, 1))
+            .await
+            .expect("the live signer signs once with the nonce");
+        let restore = || async {
+            let root = RootSigner::open(root_key(), MemoryStore::from_snapshot(&backup).unwrap())
+                .await
+                .unwrap();
+            let channel = root.open_channel(live.channel_key_id()).await.unwrap();
+            (root, channel)
+        };
+
+        // Control: the restored copy signs other content with the same nonce. Two partial
+        // signatures on different messages with one nonce is what gives the funding key away.
+        let (_, old) = restore().await;
+        assert!(!old.restored_from_backup().await.unwrap());
+        let other = musig2_commitment(&old, &nonce, 2);
+        assert_ne!(
+            other.signing_message(),
+            musig2_commitment(&old, &nonce, 1).signing_message()
+        );
+        let second = sign_test_content(&old, other.clone())
+            .await
+            .expect("control: an unmarked copy reuses the nonce");
+        assert_ne!(first, second);
+
+        // Marked restored, the copy refuses any MuSig2 signature on the channel it had.
+        let (root, old) = restore().await;
+        root.mark_restored_from_backup().await.unwrap();
+        assert!(old.restored_from_backup().await.unwrap());
+        assert_eq!(
+            sign_test_content(&old, other).await,
+            Err(SignerError::RestoredFromBackup)
+        );
+        assert_eq!(
+            sign_test_content(&old, musig2_commitment(&old, &nonce, 1)).await,
+            Err(SignerError::RestoredFromBackup)
+        );
+        let fresh_nonce = old
+            .get_musig2_nonce(slot(NoncePurpose::Commitment))
+            .await
+            .unwrap()
+            .public_nonce;
+        assert_eq!(
+            sign_test_content(&old, musig2_commitment(&old, &fresh_nonce, 3)).await,
+            Err(SignerError::RestoredFromBackup)
+        );
+        assert_eq!(
+            old.prepare_close(
+                musig2_commitment(&old, &fresh_nonce, 3),
+                crate::SigningSessionEvidence {
+                    peer_public_nonce: fresh_nonce.clone(),
+                    peer_partial_signature: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+            SignerError::RestoredFromBackup
+        );
+        // A single-key on-chain claim still signs, so funds can be taken out alone.
+        let claim = ChannelSigningContent::Onchain(crate::OnchainSigningContent {
+            key_purpose: OnchainKeyPurpose::Settlement,
+            transaction: ckb_types::packed::Transaction::default(),
+        });
+        assert!(matches!(
+            sign_test_content(&old, claim).await,
+            Ok(ChannelSignature::Onchain(_))
+        ));
+
+        // A channel created after the mark signs; marking again after a later restore stops it.
+        let new = root.create_channel().await.unwrap();
+        let new_nonce = new
+            .get_musig2_nonce(slot(NoncePurpose::Commitment))
+            .await
+            .unwrap()
+            .public_nonce;
+        assert!(!new.restored_from_backup().await.unwrap());
+        assert!(
+            sign_test_content(&new, musig2_commitment(&new, &new_nonce, 1))
+                .await
+                .is_ok()
+        );
+        root.mark_restored_from_backup().await.unwrap();
+        assert_eq!(
+            sign_test_content(&new, musig2_commitment(&new, &new_nonce, 2)).await,
+            Err(SignerError::RestoredFromBackup)
+        );
     }
 }

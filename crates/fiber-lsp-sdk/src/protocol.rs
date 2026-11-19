@@ -249,6 +249,11 @@ pub enum SignerError {
     /// The signer was bound again with a different approved funding identity.
     #[error("channel signer is already bound to a different Fiber channel")]
     ChannelAlreadyBound,
+    /// The store was marked restored from a backup after this channel existed. The backup may
+    /// predate signatures made with its MuSig2 nonces, so the channel no longer gives a MuSig2
+    /// partial signature. Single-signer on-chain claims still sign.
+    #[error("channel signer was restored from a backup and no longer signs MuSig2")]
+    RestoredFromBackup,
 }
 
 /// Public nonce returned for a nonce slot.
