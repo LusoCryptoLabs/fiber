@@ -147,6 +147,7 @@ pub mod server {
         ws_only: bool,
         cors_enabled: bool,
         cors_allowed_origins: Vec<String>,
+        max_connections: Option<u32>,
     }
 
     #[cfg(test)]
@@ -156,6 +157,7 @@ pub mod server {
         methods: impl Into<Methods>,
         cors_enabled: bool,
         cors_allowed_origins: Vec<String>,
+        max_connections: Option<u32>,
     ) -> Result<(ServerHandle, SocketAddr)> {
         let listener = TcpListener::bind(addr).await?;
         let listen_addr = listener.local_addr()?;
@@ -171,6 +173,7 @@ pub mod server {
                 ws_only: false,
                 cors_enabled,
                 cors_allowed_origins,
+                max_connections,
             },
         );
         Ok((handle, listen_addr))
@@ -212,6 +215,9 @@ pub mod server {
             .enable_ws_ping(jsonrpsee::server::PingConfig::default());
         if config.ws_only {
             server_config = server_config.ws_only();
+        }
+        if let Some(max_connections) = config.max_connections {
+            server_config = server_config.max_connections(max_connections);
         }
         let cors_enabled = config.cors_enabled;
         let cors_allowed_origins = config.cors_allowed_origins;
@@ -578,6 +584,7 @@ pub mod server {
         } else {
             None
         };
+        crate::rpc::biscuit::set_biscuit_auth_max_time(config.biscuit_auth_max_time_ms);
         let enable_auth = auth.is_some();
         let auth = Arc::new(auth.unwrap_or_else(BiscuitAuth::without_pubkey));
         let (stop_handle, handle) = stop_channel();
@@ -591,6 +598,7 @@ pub mod server {
                 ws_only: false,
                 cors_enabled: config.cors_enabled,
                 cors_allowed_origins: config.cors_allowed_origins.clone(),
+                max_connections: config.max_connections,
             },
         );
         if let (Some(listener), Some(methods)) = (ws_listener, ws_methods) {
@@ -604,6 +612,7 @@ pub mod server {
                     ws_only: true,
                     cors_enabled: config.cors_enabled,
                     cors_allowed_origins: config.cors_allowed_origins,
+                    max_connections: config.max_connections,
                 },
             );
         }
@@ -613,6 +622,59 @@ pub mod server {
             http_address,
             ws_address,
         })
+    }
+
+    #[cfg(test)]
+    mod max_connections_tests {
+        use jsonrpsee::core::client::ClientT;
+        use jsonrpsee::http_client::HttpClientBuilder;
+        use jsonrpsee::rpc_params;
+        use jsonrpsee::RpcModule;
+
+        /// How many of `calls` slow requests sent at once are answered.
+        async fn answered(max_connections: Option<u32>, calls: usize) -> usize {
+            let mut module = RpcModule::new(());
+            module
+                .register_async_method("slow", |_, _, _| async {
+                    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                    "done".to_string()
+                })
+                .expect("register");
+            let (handle, addr) =
+                super::start_server("127.0.0.1:0", None, module, false, vec![], max_connections)
+                    .await
+                    .expect("start");
+            let url = format!("http://{addr}");
+            let tasks: Vec<_> = (0..calls)
+                .map(|_| {
+                    let url = url.clone();
+                    tokio::spawn(async move {
+                        let client = HttpClientBuilder::default().build(url).expect("client");
+                        client
+                            .request::<String, _>("slow", rpc_params![])
+                            .await
+                            .is_ok()
+                    })
+                })
+                .collect();
+            let mut answered = 0;
+            for task in tasks {
+                if task.await.expect("task") {
+                    answered += 1;
+                }
+            }
+            handle.stop().expect("stop");
+            answered
+        }
+
+        #[tokio::test]
+        async fn a_raised_limit_answers_more_requests_at_once_than_the_default() {
+            assert!(
+                answered(None, 120).await < 120,
+                "jsonrpsee's default of 100 turns some away"
+            );
+            assert_eq!(answered(Some(200), 120).await, 120);
+        }
     }
 
     #[test]

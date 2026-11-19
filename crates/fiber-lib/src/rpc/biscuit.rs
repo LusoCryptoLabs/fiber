@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     str::FromStr,
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -19,9 +20,25 @@ pub use crate::lsp::BiscuitTokenIssuer;
 
 const DEFAULT_BISCUIT_AUTH_MAX_TIME: Duration = Duration::from_millis(10);
 
+/// The authorizer's time limit in milliseconds, 0 for the default: set once when the RPC server
+/// starts (`rpc.biscuit_auth_max_time_ms`).
+static BISCUIT_AUTH_MAX_TIME_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Sets how long one authorization may run; `None` keeps the default.
+pub fn set_biscuit_auth_max_time(ms: Option<u64>) {
+    BISCUIT_AUTH_MAX_TIME_MS.store(ms.unwrap_or(0), Ordering::Relaxed);
+}
+
+fn max_time_from(ms: u64) -> Duration {
+    match ms {
+        0 => DEFAULT_BISCUIT_AUTH_MAX_TIME,
+        ms => Duration::from_millis(ms),
+    }
+}
+
 fn authorizer_builder() -> AuthorizerBuilder {
     AuthorizerBuilder::new().set_limits(AuthorizerLimits {
-        max_time: DEFAULT_BISCUIT_AUTH_MAX_TIME,
+        max_time: max_time_from(BISCUIT_AUTH_MAX_TIME_MS.load(Ordering::Relaxed)),
         ..Default::default()
     })
 }
@@ -506,6 +523,14 @@ mod tests {
         assert_eq!(limits.max_time, Duration::from_millis(10));
         assert_eq!(limits.max_facts, default_limits.max_facts);
         assert_eq!(limits.max_iterations, default_limits.max_iterations);
+    }
+
+    #[test]
+    fn test_biscuit_auth_max_time_from_config() {
+        // Unset (0) keeps the default; a value replaces it. The setting itself is global, so this
+        // reads the mapping only and never changes it under the other tests.
+        assert_eq!(super::max_time_from(0), Duration::from_millis(10));
+        assert_eq!(super::max_time_from(100), Duration::from_millis(100));
     }
 
     #[test]

@@ -47,6 +47,23 @@ pub struct RpcConfig {
     #[default(Vec::new())]
     #[arg(name = "RPC_CORS_ALLOWED_ORIGINS", long = "rpc-cors-allowed-origins", env, value_parser, num_args = 0.., value_delimiter = ',')]
     pub cors_allowed_origins: Vec<String>,
+
+    /// Requests the server answers at once; jsonrpsee turns more away with 429 "Too many
+    /// connections". Its default, 100, is reached by a hosted LSP with about a hundred awake
+    /// tenants while its actors are busy.
+    #[default(None)]
+    #[arg(name = "RPC_MAX_CONNECTIONS", long = "rpc-max-connections", env)]
+    pub max_connections: Option<u32>,
+
+    /// How long one Biscuit authorization may run, in milliseconds (10 unless set). It is wall
+    /// time: on a small machine under load a valid token can take longer and be refused.
+    #[default(None)]
+    #[arg(
+        name = "RPC_BISCUIT_AUTH_MAX_TIME_MS",
+        long = "rpc-biscuit-auth-max-time-ms",
+        env
+    )]
+    pub biscuit_auth_max_time_ms: Option<u64>,
 }
 
 impl RpcConfig {

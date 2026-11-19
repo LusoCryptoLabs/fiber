@@ -204,6 +204,8 @@ pub fn gen_rpc_config() -> RpcConfig {
         ],
         cors_enabled: false,
         cors_allowed_origins: vec![],
+        max_connections: None,
+        biscuit_auth_max_time_ms: None,
     }
 }
 
