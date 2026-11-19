@@ -2367,6 +2367,8 @@ impl<S: CchOrderStore> CchState<S> {
             // that reuse the same payment hash. Only the correlated PaymentSession success
             // above is authoritative for a CCH outgoing payment.
             StoreChange::PutPreimage { .. } => vec![],
+            // A hosted tenant's, never a CCH order's.
+            StoreChange::TenantActivity { .. } => vec![],
         }
     }
 }
@@ -2650,6 +2652,11 @@ pub(crate) fn redacted_store_change_summary(change: &StoreChange) -> RedactedSto
             kind: "PutPreimage",
             payment_hash: *payment_hash,
             has_payment_preimage: true,
+        },
+        StoreChange::TenantActivity { .. } => RedactedStoreChangeSummary {
+            kind: "TenantActivity",
+            payment_hash: Hash256::default(),
+            has_payment_preimage: false,
         },
     }
 }

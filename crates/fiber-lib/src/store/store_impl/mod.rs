@@ -155,13 +155,27 @@ impl std::fmt::Debug for Store {
 impl Store {
     /// Create a logical node store backed by this store's physical database.
     pub fn namespaced(&self, namespace: NodeNamespace) -> Self {
+        // Watchers observe one logical node's state changes. Inheriting
+        // Public T's watcher would expose hosted tenant invoices and
+        // payments to Public T consumers such as CCH. A hosted tenant's
+        // changes reach it only as TenantActivity, which names the tenant
+        // and not what changed: the LSP's gateway wakes the tenant's app
+        // with it instead of the app asking every second.
+        let watcher = match (self.watcher.clone(), namespace.hosted_tenant_id()) {
+            (Some(public), Some(tenant_id)) => {
+                let tenant_id = tenant_id.to_string();
+                Some(Arc::new(move |_: StoreChange| {
+                    public(StoreChange::TenantActivity {
+                        tenant_id: tenant_id.clone(),
+                    })
+                }) as Arc<dyn Fn(StoreChange) + Send + Sync>)
+            }
+            _ => None,
+        };
         Self {
             inner: self.inner.clone(),
             namespace: Some(namespace),
-            // Watchers observe one logical node's state changes. Inheriting
-            // Public T's watcher would expose hosted tenant invoices and
-            // payments to Public T consumers such as CCH.
-            watcher: None,
+            watcher,
             #[cfg(feature = "watchtower")]
             watchtower_write_locks: self.watchtower_write_locks.clone(),
             #[cfg(feature = "watchtower")]
@@ -265,6 +279,15 @@ impl Store {
     fn notify(&self, change: StoreChange) {
         if let Some(ref watcher) = self.watcher {
             watcher(change);
+        }
+    }
+
+    /// A hosted tenant's channel was written: its watcher (namespaced) says so as TenantActivity.
+    fn notify_tenant_channel(&self) {
+        if self.namespace.is_some() {
+            self.notify(StoreChange::TenantActivity {
+                tenant_id: String::new(),
+            });
         }
     }
 
@@ -733,6 +756,9 @@ pub enum StoreChange {
         payment_hash: Hash256,
         attempt_status: AttemptStatus,
     },
+    /// Something of a hosted tenant changed (a channel, an invoice, a payment); only which
+    /// tenant, never what (`Store::namespaced`).
+    TenantActivity { tenant_id: String },
 }
 
 /// Delivers each store change to every subscriber, in the order the store made them.
@@ -1361,6 +1387,7 @@ impl ChannelActorStateStore for Store {
         let kv = KeyValue::ChannelActorState(state.id, state);
         batch.put(kv.key(), kv.value());
         batch.commit();
+        self.notify_tenant_channel();
     }
 
     fn move_channel_actor_state(&self, old_id: &Hash256, mut state: ChannelActorState) {
@@ -1398,6 +1425,7 @@ impl ChannelActorStateStore for Store {
         let kv = KeyValue::ChannelActorState(state.id, state);
         batch.put(kv.key(), kv.value());
         batch.commit();
+        self.notify_tenant_channel();
     }
 
     fn delete_channel_actor_state(&self, id: &Hash256) {

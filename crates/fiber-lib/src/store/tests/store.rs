@@ -3869,12 +3869,46 @@ fn test_node_namespace_does_not_inherit_public_store_watcher() {
         saver_clone.changes.write().unwrap().push(change);
     }));
     let tenant_store = store.namespaced(NodeNamespace::hosted_tenant("u1"));
+    let tenant_activity = |changes: &[StoreChange]| {
+        changes
+            .iter()
+            .map(|change| match change {
+                StoreChange::TenantActivity { tenant_id } => tenant_id.clone(),
+                other => panic!("a tenant's change reached the public watcher: {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
 
+    // A tenant's preimage reaches it only as "u1 changed", never the preimage or its hash.
     tenant_store.insert_preimage(gen_rand_sha256_hash(), gen_rand_sha256_hash());
-    assert!(saver.changes.read().unwrap().is_empty());
+    assert_eq!(tenant_activity(&saver.changes.read().unwrap()), vec!["u1"]);
+    // As the store_changes subscription sends it (the LSP gateway reads this shape).
+    assert_eq!(
+        serde_json::to_value(&saver.changes.read().unwrap()[0]).unwrap(),
+        serde_json::json!({"TenantActivity": {"tenant_id": "u1"}})
+    );
 
+    // So does a write of its channel.
+    tenant_store.insert_channel_actor_state(ChannelActorState::samples(42).remove(0));
+    assert_eq!(
+        tenant_activity(&saver.changes.read().unwrap()),
+        vec!["u1", "u1"]
+    );
+
+    // The public node's own channel says nothing; its preimage says what it always did.
+    store.insert_channel_actor_state(ChannelActorState::samples(43).remove(0));
+    assert_eq!(saver.changes.read().unwrap().len(), 2);
     store.insert_preimage(gen_rand_sha256_hash(), gen_rand_sha256_hash());
-    assert_eq!(saver.changes.read().unwrap().len(), 1);
+    let changes = saver.changes.read().unwrap();
+    assert_eq!(changes.len(), 3);
+    assert!(matches!(changes[2], StoreChange::PutPreimage { .. }));
+
+    // Another namespace than a hosted tenant's (the LSP's own records) says nothing.
+    drop(changes);
+    store
+        .namespaced(NodeNamespace::lsp_metadata())
+        .insert_preimage(gen_rand_sha256_hash(), gen_rand_sha256_hash());
+    assert_eq!(saver.changes.read().unwrap().len(), 3);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

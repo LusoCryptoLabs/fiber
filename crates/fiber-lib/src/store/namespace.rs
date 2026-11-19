@@ -21,6 +21,11 @@ impl NodeNamespace {
         Self(Arc::from(format!("hosted-tenant/{tenant_id}")))
     }
 
+    /// The tenant id of a hosted tenant's namespace; None for any other.
+    pub fn hosted_tenant_id(&self) -> Option<&str> {
+        self.0.strip_prefix("hosted-tenant/")
+    }
+
     pub(crate) fn key_prefix(&self) -> Vec<u8> {
         let namespace = self.0.as_bytes();
         let mut prefix = Vec::with_capacity(
