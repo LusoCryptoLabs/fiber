@@ -2818,3 +2818,217 @@ async fn hosted_tenant_pays_hosted_tenant_across_two_lsps() {
 }
 #[path = "same_hash.rs"]
 mod same_hash;
+
+/// U2 pays a hold invoice of the hosted tenant U through Public T and U cancels it, so U fails the
+/// TLC. Returns once the payer saw the payment fail and U's channel lists the failed TLC with its
+/// removal confirmed by both sides.
+async fn fail_a_hold_payment_to_the_hosted_tenant(
+    network: &LspTestNetwork,
+) -> crate::fiber_types::Hash256 {
+    let public_t = &network.nodes[0];
+    let hosted = network.tenant(0, TENANT_ID);
+    let payer = network.tenant(0, "u2");
+
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash = crate::fiber_types::Hash256::from(
+        crate::fiber_types::HashAlgorithm::CkbHash.hash(preimage),
+    );
+    let hold_invoice: fiber_json_types::InvoiceResult = hosted
+        .client
+        .request(
+            "new_invoice",
+            rpc_params![fiber_json_types::NewInvoiceParams {
+                amount: 1_000_000,
+                description: Some("hosted hold invoice U cancels".to_string()),
+                currency: fiber_json_types::Currency::Fibd,
+                payment_preimage: None,
+                payment_hash: Some(payment_hash.into()),
+                expiry: Some(60 * 60),
+                fallback_address: None,
+                final_expiry_delta: None,
+                udt_type_script: None,
+                hash_algorithm: None,
+                allow_mpp: Some(false),
+                allow_trampoline_routing: Some(true),
+            }],
+        )
+        .await
+        .expect("create hosted hold invoice");
+
+    network
+        .send_payment(
+            0,
+            "u2",
+            SendPaymentCommand {
+                invoice: Some(hold_invoice.invoice_address),
+                max_fee_amount: Some(2_000_000),
+                trampoline_hops: Some(vec![public_t.pubkey]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("send hosted tenant payment through LSP RPC");
+    wait_until_async_timeout(|| async {
+        hosted.node.get_invoice_status(&payment_hash) == Some(CkbInvoiceStatus::Received)
+    })
+    .await;
+    let _: fiber_json_types::GetInvoiceResult = hosted
+        .client
+        .request(
+            "cancel_invoice",
+            rpc_params![fiber_json_types::InvoiceParams {
+                payment_hash: payment_hash.into(),
+            }],
+        )
+        .await
+        .expect("U cancels its hold invoice");
+    let mut status = PaymentStatus::Created;
+    for _ in 0..120 {
+        status = payer.node.get_payment_status(payment_hash).await;
+        if matches!(status, PaymentStatus::Success | PaymentStatus::Failed) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(
+        status,
+        PaymentStatus::Failed,
+        "the payment U cancelled fails"
+    );
+
+    // U's channel still lists the failed TLC, its removal confirmed.
+    wait_until_async_timeout(|| async {
+        hosted
+            .node
+            .get_channel_actor_state(hosted.private_channel_id)
+            .tlc_state
+            .all_tlcs()
+            .any(|tlc| tlc.is_fail_remove_confirmed())
+    })
+    .await;
+    payment_hash
+}
+
+async fn evict_hosted_tenant(
+    network: &LspTestNetwork,
+) -> Result<crate::rpc::lsp::LspTenantStatus, jsonrpsee::core::client::Error> {
+    network
+        .lsp(0)
+        .client
+        .request(
+            "lsp_evict_tenant",
+            rpc_params![LspTenantParams {
+                tenant_id: network.tenant(0, TENANT_ID).tenant_id.as_str().to_string(),
+            }],
+        )
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosted_tenant_with_only_failed_tlcs_can_be_evicted() {
+    init_tracing();
+
+    // Hosted U2 -private- Public T -private- Hosted U. U2 pays a hold invoice of U and U cancels
+    // it, so U fails the TLC. The failed TLC stays listed in U's channel after both sides confirm
+    // its removal. Counted as active, it kept U busy and never evicted, so T went on handing
+    // payments to a runtime whose wallet was closed.
+    let network = create_lsp_test_network(
+        &[((0, 1), (HUGE_CKB_AMOUNT, HUGE_CKB_AMOUNT), true)],
+        2,
+        &[
+            ((0, TENANT_ID), (HUGE_CKB_AMOUNT, HUGE_CKB_AMOUNT)),
+            ((0, "u2"), (HUGE_CKB_AMOUNT, HUGE_CKB_AMOUNT)),
+        ],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    fail_a_hold_payment_to_the_hosted_tenant(&network).await;
+
+    let evicted = evict_hosted_tenant(&network)
+        .await
+        .expect("a tenant whose only TLCs failed and were removed can be evicted");
+    assert!(matches!(
+        evicted.runtime_status,
+        LspTenantRuntimeStatus::Cold
+    ));
+
+    network.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosted_tenant_with_a_closed_channel_holding_tlcs_can_be_evicted() {
+    use crate::fiber::channel::ChannelActorStateStore;
+
+    init_tracing();
+
+    // A closed channel keeps its TLC records: a force close settles them on chain, through the
+    // watchtower, not through the tenant's runtime. Counted as active, they kept the tenant busy
+    // for good. Here U's channel closes and its stored record still lists a TLC in flight, as a
+    // force close with a TLC in it leaves it.
+    let network = create_lsp_test_network(
+        &[((0, 1), (HUGE_CKB_AMOUNT, HUGE_CKB_AMOUNT), true)],
+        2,
+        &[
+            ((0, TENANT_ID), (HUGE_CKB_AMOUNT, HUGE_CKB_AMOUNT)),
+            ((0, "u2"), (HUGE_CKB_AMOUNT, HUGE_CKB_AMOUNT)),
+        ],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    fail_a_hold_payment_to_the_hosted_tenant(&network).await;
+    let hosted = network.tenant(0, TENANT_ID);
+    let channel_id = hosted.private_channel_id;
+    let failed = hosted
+        .node
+        .get_channel_actor_state(channel_id)
+        .tlc_state
+        .all_tlcs()
+        .find(|tlc| tlc.is_fail_remove_confirmed())
+        .cloned()
+        .expect("the failed TLC");
+
+    network.nodes[0]
+        .send_shutdown(channel_id, false)
+        .await
+        .expect("Public T closes U's channel");
+    wait_until_async_timeout(|| async {
+        hosted
+            .node
+            .get_channel_actor_state(channel_id)
+            .state
+            .is_closed()
+    })
+    .await;
+
+    // The closed channel's record with the TLC still in flight.
+    let mut closed = hosted.node.get_channel_actor_state(channel_id).clone();
+    let tlc = closed
+        .tlc_state
+        .get_mut(&failed.tlc_id)
+        .expect("the closed channel keeps the TLC record");
+    tlc.removed_reason = None;
+    tlc.removed_confirmed_at = None;
+    tlc.status =
+        crate::fiber_types::TlcStatus::Inbound(crate::fiber_types::InboundTlcStatus::Committed);
+    assert!(!tlc.is_fail_remove_confirmed());
+    hosted.node.store.insert_channel_actor_state(closed);
+    assert_eq!(
+        hosted
+            .node
+            .get_channel_actor_state(channel_id)
+            .tlc_state
+            .all_tlcs()
+            .count(),
+        1
+    );
+
+    let evicted = evict_hosted_tenant(&network)
+        .await
+        .expect("a tenant whose TLCs are only in a closed channel can be evicted");
+    assert!(matches!(
+        evicted.runtime_status,
+        LspTenantRuntimeStatus::Cold
+    ));
+
+    network.stop().await;
+}

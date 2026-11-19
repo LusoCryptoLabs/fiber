@@ -7809,11 +7809,24 @@ where
 {
     #[cfg(not(target_arch = "wasm32"))]
     fn hosted_tenant_activity(&self) -> HostedTenantActivity {
+        // A closed channel keeps its TLC records (a force close settles them on chain, through
+        // the watchtower, not the tenant's runtime), so only open channels count: otherwise a
+        // tenant whose channel closed with TLCs in it stays busy and is never evicted. A failed
+        // TLC whose removal both sides confirmed stays listed too, until a later round prunes it:
+        // counted, it keeps a tenant busy, so payments are handed to its runtime while the
+        // wallet is closed and no signer can take them.
         let active_tlcs = self
             .store
             .get_all_channel_states()
             .into_iter()
-            .map(|channel| channel.tlc_state.all_tlcs().count())
+            .filter(|channel| !channel.is_closed())
+            .map(|channel| {
+                channel
+                    .tlc_state
+                    .all_tlcs()
+                    .filter(|tlc| !tlc.is_fail_remove_confirmed())
+                    .count()
+            })
             .sum();
         HostedTenantActivity {
             inflight_payments: self.inflight_payments.len(),
