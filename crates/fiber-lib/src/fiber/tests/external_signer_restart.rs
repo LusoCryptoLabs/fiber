@@ -2662,3 +2662,73 @@ async fn test_internal_channel_maintenance_force_closes_stalled_local_announced_
     actor_task.await.unwrap();
     network_task.await.unwrap();
 }
+
+/// A channel closed by the peer while a signature request is pending asks for nothing more.
+#[tokio::test]
+async fn test_closed_channel_requires_no_external_signature() {
+    use crate::fiber::network::FiberActorEvent;
+    use ckb_types::prelude::Pack;
+
+    init_tracing();
+    let (_restartable, signer) = RestartableExternalSigner::create().await;
+    let ([tenant, public_node], channel_id) =
+        setup_restartable_external_channel(false, &signer).await;
+
+    let payment = public_node
+        .send_payment_keysend(&tenant, 10_000, false)
+        .await
+        .expect("start inbound keysend");
+    approve_fixture_keysend(&signer, &public_node, payment.payment_hash, 10_000, true).await;
+    wait_until_async_timeout(|| async {
+        matches!(
+            get_signing_status(&tenant, channel_id)
+                .await
+                .map(|r| r.status),
+            Ok(ChannelSigningStatus::SignatureRequired { .. })
+        )
+    })
+    .await;
+
+    public_node
+        .send_shutdown(channel_id, true)
+        .await
+        .expect("public node force closes");
+    wait_until_async_timeout(|| async {
+        let state = public_node.get_channel_actor_state(channel_id);
+        matches!(state.state, ChannelState::Closed(_)) && state.shutdown_transaction_hash.is_some()
+    })
+    .await;
+    let shutdown_tx_hash = public_node
+        .get_channel_actor_state(channel_id)
+        .shutdown_transaction_hash
+        .clone()
+        .unwrap();
+    tenant
+        .network_actor
+        .send_message(NetworkActorMessage::new_event(
+            FiberActorEvent::ClosingTransactionConfirmed(
+                public_node.pubkey,
+                channel_id,
+                shutdown_tx_hash.pack(),
+                true,
+                false,
+            ),
+        ))
+        .expect("tenant network actor alive");
+    wait_until_async_timeout(|| async {
+        matches!(
+            tenant.get_channel_actor_state(channel_id).state,
+            ChannelState::Closed(_)
+        )
+    })
+    .await;
+
+    let status = get_signing_status(&tenant, channel_id)
+        .await
+        .unwrap()
+        .status;
+    assert!(
+        matches!(status, ChannelSigningStatus::NoSignatureRequired),
+        "closed channel still asks for a signature: {status:?}"
+    );
+}

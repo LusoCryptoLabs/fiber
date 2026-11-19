@@ -6217,6 +6217,11 @@ impl ChannelActorState {
 
 impl ChannelActorState {
     pub fn channel_signing_status(&self) -> ChannelSigningStatus {
+        // A closed channel signs nothing more: a request left pending at the close is void, and
+        // a signer refusing it must not be kept from the settlement that follows.
+        if self.is_closed() {
+            return ChannelSigningStatus::NoSignatureRequired;
+        }
         self.channel_signer.signing_status(&self.signing_context)
     }
 }
