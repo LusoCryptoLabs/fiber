@@ -8505,6 +8505,52 @@ async fn test_own_commitment_published_elsewhere_closes_the_channel() {
     }
 }
 
+/// A node down while its own commitment closed the channel on chain sees that as soon as it starts
+/// again, not at its next round five minutes later. A hosted tenant can wake for less than that.
+#[tokio::test]
+async fn test_a_node_started_after_its_commitment_closed_the_channel_closes_it() {
+    init_tracing();
+    let (mut node_a, _node_b, channel_id) =
+        create_nodes_with_established_channel(100000000000, 100000000000, false).await;
+    let own = node_a
+        .get_channel_actor_state(channel_id)
+        .latest_commitment_transaction
+        .clone()
+        .expect("an established channel has a commitment of its own")
+        .into_view();
+    let deps = crate::ckb::contracts::get_cell_deps(
+        vec![crate::ckb::contracts::Contract::FundingLock],
+        &None,
+    )
+    .await
+    .expect("funding lock cell deps");
+    let publish = own
+        .as_advanced_builder()
+        .set_cell_deps(deps.into_iter().collect())
+        .build();
+    node_a.stop().await;
+    assert!(matches!(
+        node_a.submit_tx(publish.clone()).await,
+        TxStatus::Committed(..)
+    ));
+    node_a.start().await;
+    wait_until_timeout(20_000, || {
+        channel_closed_with_flags(
+            &node_a,
+            channel_id,
+            CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+        )
+    })
+    .await;
+    let expected: H256 = publish.hash().unpack();
+    assert_eq!(
+        node_a
+            .get_channel_actor_state(channel_id)
+            .shutdown_transaction_hash,
+        Some(expected)
+    );
+}
+
 /// The control: a transaction to a lock that is neither side's commitment leaves the channel open.
 #[tokio::test]
 async fn test_a_spend_to_no_commitment_lock_leaves_the_channel() {

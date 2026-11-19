@@ -3288,6 +3288,11 @@ where
                             | ChannelState::AwaitingChannelReady(_)
                     ) {
                         if let Some(actor_state) = self.store.get_channel_actor_state(&channel_id) {
+                            // Without the remote keys there is no funding cell to look for, and
+                            // building its lock panics the actor.
+                            if actor_state.remote_channel_public_keys.is_none() {
+                                continue;
+                            }
                             let funding_lock_script = state
                                 .get_cached_channel_funding_lock_script(channel_id, &actor_state);
                             // Spawn async task for concurrent RPC call
@@ -10079,6 +10084,13 @@ where
         myself.send_interval(CHECK_CHANNELS_SHUTDOWN_INTERVAL, || {
             FiberActorMessage::new_command(FiberActorCommand::CheckChannelsShutdown)
         });
+        // A hosted tenant can wake for less than the interval and be put back to sleep after:
+        // check at once whether a channel closed on chain while it slept.
+        myself
+            .send_message(FiberActorMessage::new_command(
+                FiberActorCommand::CheckChannelsShutdown,
+            ))
+            .expect(ASSUME_NETWORK_MYSELF_ALIVE);
         self.core
             .retry_hold_tlc_sets(&FiberActorRef::from_fiber(&myself));
         Ok(())
@@ -10543,6 +10555,13 @@ where
         myself.send_interval(CHECK_CHANNELS_SHUTDOWN_INTERVAL, || {
             NetworkActorMessage::new_command(FiberActorCommand::CheckChannelsShutdown)
         });
+        // A channel may have closed on chain while the node was down: check at once, not at the
+        // end of the first interval.
+        myself
+            .send_message(NetworkActorMessage::new_command(
+                FiberActorCommand::CheckChannelsShutdown,
+            ))
+            .expect(ASSUME_NETWORK_MYSELF_ALIVE);
 
         // Trigger hold tlc fulfill retry and timeout checks at startup.
         self.core

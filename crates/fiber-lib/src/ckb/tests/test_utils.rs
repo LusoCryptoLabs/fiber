@@ -96,6 +96,11 @@ impl BlockTimestampContext {
 
 pub static MOCK_CONTEXT: Lazy<RwLock<MockContext>> = Lazy::new(|| RwLock::new(MockContext::new()));
 
+/// Every transaction with inputs the mock chains committed, kept like the cells in `MOCK_CONTEXT`
+/// for all nodes, so a node started again still finds what closed its channel.
+pub static MOCK_COMMITTED_TXS: Lazy<RwLock<Vec<TransactionView>>> =
+    Lazy::new(|| RwLock::new(Vec::new()));
+
 pub struct MockContext {
     pub context: Context,
     pub contracts_context: ContractsContext,
@@ -653,6 +658,7 @@ impl Actor for MockChainActor {
                         Ok(cycles) => {
                             if let Some(c) = cycles {
                                 debug!("Verified transaction: {:?} with {} CPU cycles", tx, c);
+                                MOCK_COMMITTED_TXS.write().unwrap().push(tx.clone());
                             } else {
                                 debug!(
                                     "Funding transaction {:?} committed without script verification",
@@ -1034,8 +1040,23 @@ impl CkbChainClient for MockCkbChainClient {
 
     async fn get_shutdown_tx(
         &self,
-        _funding_lock_script: ckb_types::packed::Script,
+        funding_lock_script: ckb_types::packed::Script,
     ) -> Result<Option<crate::ckb::client::GetShutdownTxResponse>, anyhow::Error> {
-        Ok(None)
+        // The committed transaction that spends a cell of the funding lock, as the indexer finds it.
+        let committed = MOCK_COMMITTED_TXS.read().unwrap().clone();
+        let context = &MOCK_CONTEXT.read().unwrap().context;
+        Ok(committed
+            .into_iter()
+            .find(|tx| {
+                tx.inputs().into_iter().any(|input| {
+                    context
+                        .get_cell(&input.previous_output())
+                        .is_some_and(|(output, _)| output.lock() == funding_lock_script)
+                })
+            })
+            .map(|tx| crate::ckb::client::GetShutdownTxResponse {
+                transaction: Some(tx),
+                tx_status: TxStatus::Committed(0, H256::default(), 0),
+            }))
     }
 }
