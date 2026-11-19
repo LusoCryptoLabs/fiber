@@ -7033,14 +7033,14 @@ where
                 let deferred =
                     std::mem::take(&mut state.fiber.deferred_hosted_trampoline_settlements);
                 for session_key in deferred {
-                    state
-                        .fiber
-                        .resolve_trampoline_upstream(
-                            FiberActorRef::from_network(&myself),
-                            session_key,
-                            None,
-                        )
-                        .await;
+                    // Boxed: inline, this ~22 KB future made every public command's
+                    // future (and its debug stack frame) that large.
+                    Box::pin(state.fiber.resolve_trampoline_upstream(
+                        FiberActorRef::from_network(&myself),
+                        session_key,
+                        None,
+                    ))
+                    .await;
                 }
                 Ok(())
             }
