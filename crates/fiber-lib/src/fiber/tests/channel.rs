@@ -8434,6 +8434,121 @@ async fn test_remote_force_shutdown_awaiting_channel_ready_closes_both_sides() {
     );
 }
 
+/// Our own commitment, published by someone else (a recovery tool, another device), closes the
+/// channel on chain. This node's copy of it differs in its cell deps, so in its hash: the node must
+/// not wait for that copy and stay ShuttingDown.
+#[tokio::test]
+async fn test_own_commitment_published_elsewhere_closes_the_channel() {
+    init_tracing();
+    for waiting in [false, true] {
+        let (node_a, _node_b, channel_id) =
+            create_nodes_with_established_channel(100000000000, 100000000000, false).await;
+        let own = node_a
+            .get_channel_actor_state(channel_id)
+            .latest_commitment_transaction
+            .clone()
+            .expect("an established channel has a commitment of its own")
+            .into_view();
+        if waiting {
+            // This node asked for its own close, and waits for its copy of the commitment (the
+            // state set here, not by a broadcast the test chain would confirm at once).
+            let mut state = node_a.get_channel_actor_state(channel_id);
+            state.state =
+                ChannelState::ShuttingDown(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION);
+            node_a
+                .update_channel_actor_state(
+                    state,
+                    Some(ReloadParams {
+                        notify_changes: false,
+                    }),
+                )
+                .await;
+        }
+        // The same commitment as someone else built it: another cell dep, another hash.
+        let elsewhere = own
+            .as_advanced_builder()
+            .cell_dep(
+                CellDep::new_builder()
+                    .out_point(ckb_types::packed::OutPoint::new([7u8; 32].pack(), 0))
+                    .build(),
+            )
+            .build();
+        assert_ne!(elsewhere.hash(), own.hash());
+        node_a
+            .network_actor
+            .send_message(NetworkActorMessage::new_command(
+                FiberActorCommand::RemoteForceShutdownChannel(
+                    channel_id,
+                    Some(GetShutdownTxResponse {
+                        transaction: Some(elsewhere.clone()),
+                        tx_status: TxStatus::Committed(0, Default::default(), 0),
+                    }),
+                ),
+            ))
+            .expect("node_a network actor alive");
+        wait_until_timeout(30_000, || {
+            channel_closed_with_flags(
+                &node_a,
+                channel_id,
+                CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+            )
+        })
+        .await;
+        let expected: H256 = elsewhere.hash().unpack();
+        assert_eq!(
+            node_a
+                .get_channel_actor_state(channel_id)
+                .shutdown_transaction_hash,
+            Some(expected),
+            "waiting {waiting}: closed by the commitment that confirmed"
+        );
+    }
+}
+
+/// The control: a transaction to a lock that is neither side's commitment leaves the channel open.
+#[tokio::test]
+async fn test_a_spend_to_no_commitment_lock_leaves_the_channel() {
+    init_tracing();
+    let (node_a, _node_b, channel_id) =
+        create_nodes_with_established_channel(100000000000, 100000000000, false).await;
+    let own = node_a
+        .get_channel_actor_state(channel_id)
+        .latest_commitment_transaction
+        .clone()
+        .expect("an established channel has a commitment of its own")
+        .into_view();
+    let output = own.outputs().get(0).expect("a commitment output");
+    let other = output
+        .clone()
+        .as_builder()
+        .lock(
+            output
+                .lock()
+                .as_builder()
+                .args([9u8; 36].to_vec().pack())
+                .build(),
+        )
+        .build();
+    let tx = own.as_advanced_builder().set_outputs(vec![other]).build();
+    node_a
+        .network_actor
+        .send_message(NetworkActorMessage::new_command(
+            FiberActorCommand::RemoteForceShutdownChannel(
+                channel_id,
+                Some(GetShutdownTxResponse {
+                    transaction: Some(tx),
+                    tx_status: TxStatus::Committed(0, Default::default(), 0),
+                }),
+            ),
+        ))
+        .expect("node_a network actor alive");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(matches!(
+        node_a.get_channel_actor_state(channel_id).state,
+        ChannelState::ChannelReady
+    ));
+}
+
 #[tokio::test]
 async fn test_remote_force_shutdown_awaiting_channel_ready_after_restart() {
     init_tracing();

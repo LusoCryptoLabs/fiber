@@ -5405,13 +5405,22 @@ where
             tx_status: TxStatus::Committed(..),
         } = response
         {
-            // we only check remote sent force close transaction here
+            // A commitment of either side closed the channel: the counter party's, or this side's
+            // own published by someone else (a recovery tool, another device), which differs from
+            // this node's copy in its cell deps and so in its hash. Waiting for that copy would
+            // leave the channel ShuttingDown after it closed on chain.
             if tx.outputs().len() == 1 {
                 if let Some(output) = tx.outputs().get(0) {
-                    // Check if channel is force closed by counter party
-                    let lock_args =
-                        &blake2b_256(state.get_commitment_lock_script_xonly(true))[0..20];
-                    if &output.lock().args().raw_data()[0..20] == lock_args {
+                    let args = output.lock().args().raw_data();
+                    let commitment_of = |for_remote: bool| {
+                        args.len() >= 20
+                            && args[0..20]
+                                == blake2b_256(state.get_commitment_lock_script_xonly(for_remote))
+                                    [0..20]
+                    };
+                    let by_remote = commitment_of(true);
+                    let own = !by_remote && commitment_of(false);
+                    if by_remote || own {
                         let channel_id = state.get_id();
                         let pubkey = state.get_remote_pubkey();
                         let tx_hash = tx.hash();
@@ -5430,11 +5439,17 @@ where
                                     .store_shutdown_settlement_record(&channel_id, &record);
                             }
                         }
-                        tracing::debug!("channel {channel_id:?} is shutdown by remote");
+                        if own {
+                            tracing::debug!(
+                                "channel {channel_id:?} is shutdown by its own commitment, published elsewhere"
+                            );
+                        } else {
+                            tracing::debug!("channel {channel_id:?} is shutdown by remote");
+                        }
                         myself
                             .send_message(FiberActorMessage::Event(
                                 FiberActorEvent::ClosingTransactionConfirmed(
-                                    pubkey, channel_id, tx_hash, true, false,
+                                    pubkey, channel_id, tx_hash, true, own,
                                 ),
                             ))
                             .expect(ASSUME_NETWORK_ACTOR_ALIVE);

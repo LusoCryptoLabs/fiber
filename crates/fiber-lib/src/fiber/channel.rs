@@ -10314,10 +10314,12 @@ impl ChannelActorState {
         match self.state {
             ChannelState::ShuttingDown(flags)
                 if flags.contains(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION) => {}
+            // A force close confirmed on chain closes the channel from any open state: the counter
+            // party's commitment, or this side's own published by someone else.
             ChannelState::ChannelReady
             | ChannelState::ShuttingDown(..)
             | ChannelState::AwaitingChannelReady(_)
-                if force && !close_by_us => {}
+                if force => {}
             _ => {
                 return Err(ProcessingChannelError::InvalidState(format!(
                     "Expecting commitment transaction confirmed event in unexpected state {:?} force {force} close_by_us {close_by_us}",
