@@ -466,7 +466,7 @@ pub mod server {
 
             #[cfg(feature = "watchtower")]
             if config.is_module_enabled("watchtower") {
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(all(not(target_arch = "wasm32"), feature = "lsp"))]
                 let watchtower_quotas = match lsp_actor.as_ref() {
                     Some(actor) => {
                         ractor::call!(actor, crate::lsp::LspServiceMessage::GetWatchtowerQuotas)
@@ -476,6 +476,10 @@ pub mod server {
                     }
                     None => Default::default(),
                 };
+                // Without the lsp feature there is no LSP service to ask, so the
+                // watchtower uses the default quotas.
+                #[cfg(all(not(target_arch = "wasm32"), not(feature = "lsp")))]
+                let watchtower_quotas = crate::lsp_config::WatchtowerQuotas::default();
                 #[cfg(target_arch = "wasm32")]
                 let watchtower_quotas = crate::lsp_config::WatchtowerQuotas::default();
                 modules
