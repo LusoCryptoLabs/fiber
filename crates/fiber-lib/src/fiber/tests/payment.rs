@@ -2367,6 +2367,63 @@ async fn test_send_payment_with_normal_invoice_workflow() {
     node_0.wait_until_no_inflight_payments().await;
 }
 
+// An invoice made with amount 0 has no amount: paid without one it is refused, and paid with
+// one its payee takes exactly that.
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn test_send_payment_to_invoice_without_amount() {
+    init_tracing();
+    let (nodes, channels) = create_n_nodes_network_with_params(
+        &[(
+            (0, 1),
+            ChannelParameters {
+                public: true,
+                node_a_funding_amount: HUGE_CKB_AMOUNT,
+                node_b_funding_amount: HUGE_CKB_AMOUNT,
+                ..Default::default()
+            },
+        )],
+        2,
+        Some(gen_rpc_config()),
+    )
+    .await;
+    let [node_0, node_1] = nodes.try_into().expect("2 nodes");
+
+    let invoice = node_1
+        .gen_invoice(NewInvoiceParams {
+            amount: 0,
+            description: Some("any amount".to_string()),
+            final_expiry_delta: Some(2048),
+            ..Default::default()
+        })
+        .await;
+    let parsed: CkbInvoice = invoice.invoice_address.parse().expect("an invoice");
+    assert_eq!(parsed.amount(), None);
+
+    let res = node_0
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.invoice_address.clone()),
+            ..Default::default()
+        })
+        .await;
+    assert!(res.is_err(), "paid without an amount: {res:?}");
+
+    let before = node_1.get_local_balance_from_channel(channels[0]);
+    let res = node_0
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.invoice_address),
+            amount: Some(12_345_678),
+            ..Default::default()
+        })
+        .await
+        .expect("paid with an amount");
+    node_0.wait_until_success(res.payment_hash).await;
+    assert_eq!(
+        node_1.get_local_balance_from_channel(channels[0]) - before,
+        12_345_678
+    );
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn test_send_payment_with_more_capacity_for_payself() {

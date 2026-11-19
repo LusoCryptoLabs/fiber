@@ -360,7 +360,10 @@ where
                 ));
             }
         }
-        let mut invoice_builder = InvoiceBuilder::new(params_currency).amount(Some(params.amount));
+        // An amount of 0 makes an invoice with no amount, as in BOLT 11: its payer says how much
+        // (send_payment's `amount`), and its payee takes what arrives.
+        let amount = (params.amount > 0).then_some(params.amount);
+        let mut invoice_builder = InvoiceBuilder::new(params_currency).amount(amount);
 
         // Convert payment_preimage and payment_hash from JSON types -> internal Hash256
         let preimage_hash = params.payment_preimage.map(fiber_types::Hash256::from);

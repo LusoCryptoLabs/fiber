@@ -119,7 +119,7 @@ pub struct CkbInvoice {
 #[serde_as]
 #[derive(Serialize, Deserialize, Default, Clone, JsonSchema)]
 pub struct NewInvoiceParams {
-    /// The amount of the invoice.
+    /// The amount of the invoice. 0 makes an invoice with no amount: its payer says how much.
     #[serde_as(as = "U128Hex")]
     #[schemars(schema_with = "schema_as_uint_hex")]
     pub amount: u128,

@@ -769,7 +769,7 @@ Generates a new invoice.
 
 ##### Params
 
-* `amount` - <em>`u128`</em>, The amount of the invoice.
+* `amount` - <em>`u128`</em>, The amount of the invoice. 0 makes an invoice with no amount: its payer says how much.
 * `description` - <em>`Option<String>`</em>, The description of the invoice.
 * `currency` - <em>[Currency](#type-currency)</em>, The currency of the invoice.
 * `payment_preimage` - <em>Option<[Hash256](#type-hash256)></em>, The preimage to settle an incoming TLC payable to this invoice. If preimage is set, hash must be absent.
