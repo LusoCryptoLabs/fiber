@@ -186,6 +186,10 @@ pub(crate) struct CommitmentState {
     pub lifecycle: crate::lifecycle::LifecycleState,
 }
 
+/// How long past its terms a settled payment's authorization stays: a wallet whose clock runs
+/// ahead still refuses its invoice as resolved.
+pub(crate) const SETTLED_KEPT_MS: u64 = 24 * 60 * 60 * 1000;
+
 pub(crate) fn invalid(message: &str) -> SignerError {
     SignerError::InvalidContent(format!("commitment validation: {message}"))
 }
@@ -885,6 +889,73 @@ impl CommitmentState {
                 && peer_tlc.hash_algorithm == tlc.hash_algorithm
                 && peer_tlc.expiry == tlc.expiry
         })
+    }
+
+    /// Whether `hash` is still in a lane's `retired`, in `payments` and in the released marks.
+    #[cfg(test)]
+    pub(crate) fn kept_for(&self, hash: &Hash256) -> (bool, bool, bool) {
+        (
+            self.lanes
+                .iter()
+                .flatten()
+                .any(|lane| lane.retired.iter().any(|t| t.hash == *hash)),
+            self.payments.iter().any(|p| p.terms.payment_hash == *hash),
+            self.lifecycle.released.contains(hash),
+        )
+    }
+
+    /// Drops what a payment no longer needs once it is over, so a channel's state does not grow
+    /// with its payments. A TLC removed in both lanes and held by no commitment still kept leaves
+    /// `retired`: the payment's authorization, resolved, still refuses the same invoice again.
+    /// That authorization and its released mark go a day after its terms end, once nothing holds
+    /// its hash: then an outgoing TLC with that hash has no authorization and is refused, and an
+    /// incoming one is taken in cancelled (`validate`).
+    pub(crate) fn prune_settled(&mut self, now_ms: u64) {
+        let mut held: std::collections::HashSet<Hash256> = self
+            .lifecycle
+            .commitments
+            .iter()
+            .flat_map(|r| r.settlement.data.tlcs.iter().map(|t| t.payment_hash))
+            .collect();
+        held.extend(
+            self.lanes
+                .iter()
+                .flatten()
+                .flat_map(|lane| lane.tlcs.iter().map(|t| t.hash)),
+        );
+        if let [Some(a), Some(b)] = &self.lanes {
+            let in_both = |hash: &Hash256| {
+                a.retired.iter().any(|t| t.hash == *hash)
+                    && b.retired.iter().any(|t| t.hash == *hash)
+            };
+            let over: std::collections::HashSet<Hash256> = a
+                .retired
+                .iter()
+                .map(|t| t.hash)
+                .filter(|hash| !held.contains(hash) && in_both(hash))
+                .collect();
+            for lane in self.lanes.iter_mut().flatten() {
+                lane.retired.retain(|t| !over.contains(&t.hash));
+            }
+        }
+        held.extend(
+            self.lanes
+                .iter()
+                .flatten()
+                .flat_map(|lane| lane.retired.iter().map(|t| t.hash)),
+        );
+        self.payments.retain(|p| {
+            held.contains(&p.terms.payment_hash)
+                || now_ms
+                    <= p.terms
+                        .expires_at_ms
+                        .max(p.terms.max_tlc_expiry_ms)
+                        .saturating_add(SETTLED_KEPT_MS)
+        });
+        let payments = &self.payments;
+        self.lifecycle
+            .released
+            .retain(|hash| payments.iter().any(|p| p.terms.payment_hash == *hash));
     }
 
     pub(crate) fn release_preimage(

@@ -3507,3 +3507,103 @@ async fn the_lanes_stay_small_however_many_states() {
         .expect("the newest revocation takes the first, pruned, commitment");
     assert_eq!(taking.context.revoked.version, 20);
 }
+
+/// A payment over in both lanes leaves `retired` once no kept commitment holds it, and its
+/// authorization and released mark once its terms have ended; the same invoice is refused all
+/// along, and with no authorization left it is taken in cancelled, never paid to us
+/// (`CommitmentState::prune_settled`).
+#[tokio::test]
+async fn a_settled_payment_leaves_nothing_once_its_terms_end() {
+    let f = Fixture::new(false).await;
+    let hash = f.terms(true).payment_hash;
+    let paid = SettlementData {
+        local_amount: 450,
+        remote_amount: 550,
+        tlcs: vec![],
+    };
+    for lane in [false, true] {
+        f.sign(lane, 0, f.opening()).await;
+    }
+    f.signer
+        .authorize_invoice(f.terms(true), [9; 32].into())
+        .await
+        .unwrap();
+    for lane in [false, true] {
+        f.sign(lane, 1, f.incoming(lane)).await;
+        revoke(&f, lane, 1..=1).await;
+    }
+    f.signer
+        .authorize_fulfillment(hash, [9; 32].into())
+        .await
+        .unwrap();
+    assert_eq!(
+        f.signer.commitment_state_for_test().await.kept_for(&hash),
+        (false, true, false),
+        "in flight: not retired yet (a fulfillment resolves; only a preimage release marks)"
+    );
+    for version in 2..=3 {
+        for lane in [false, true] {
+            f.sign(lane, version, paid.clone()).await;
+            revoke(&f, lane, version..=version).await;
+        }
+    }
+    assert_eq!(
+        f.signer.commitment_state_for_test().await.kept_for(&hash),
+        (false, true, false),
+        "over in both lanes and in no kept commitment: out of retired, its authorization kept"
+    );
+    let (content, context) = f.request(true, 4, f.incoming(true)).await;
+    f.assert_rejected(content, context, "resolved").await;
+
+    // Past its terms and the margin, a signature drops the rest.
+    let later = f.terms(true).max_tlc_expiry_ms + crate::commitment::SETTLED_KEPT_MS + 1;
+    sign_at(&f, false, 4, paid.clone(), later).await;
+    assert_eq!(
+        f.signer.commitment_state_for_test().await.kept_for(&hash),
+        (false, false, false)
+    );
+    // The same invoice again now has no authorization: taken in cancelled, never paid to us.
+    let mut again = f.incoming(true);
+    again.local_amount = 450;
+    again.remote_amount = 500;
+    again.tlcs[0].expiry = later + 30 * 24 * 60 * 60 * 1000;
+    sign_at(&f, true, 4, again, later).await;
+    let paid_to_us = SettlementData {
+        local_amount: 500,
+        remote_amount: 500,
+        tlcs: vec![],
+    };
+    let (content, context) = f.request(true, 5, paid_to_us).await;
+    f.assert_rejected(content, context, "balances do not match")
+        .await;
+    sign_at(&f, true, 5, paid.clone(), later).await;
+    assert!(f
+        .signer
+        .authorize_fulfillment(hash, [9; 32].into())
+        .await
+        .is_err());
+}
+
+/// Control: within its terms' margin, a settled payment's authorization stays.
+#[tokio::test]
+async fn a_settled_payment_stays_within_its_margin() {
+    let f = Fixture::new(false).await;
+    let hash = f.terms(false).payment_hash;
+    for lane in [false, true] {
+        f.sign(lane, 0, f.opening()).await;
+    }
+    f.signer.authorize_payment(f.terms(false)).await.unwrap();
+    let late = f.terms(false).max_tlc_expiry_ms + crate::commitment::SETTLED_KEPT_MS;
+    sign_at(&f, false, 1, f.opening(), late).await;
+    assert_eq!(
+        f.signer.commitment_state_for_test().await.kept_for(&hash),
+        (false, true, false),
+        "an unused authorization at its margin's last moment stays"
+    );
+    sign_at(&f, true, 1, f.opening(), late + 1).await;
+    assert_eq!(
+        f.signer.commitment_state_for_test().await.kept_for(&hash),
+        (false, false, false),
+        "one moment past it, it goes"
+    );
+}

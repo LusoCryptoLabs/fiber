@@ -948,7 +948,7 @@ impl<S: SignerStore> ChannelSigner<S> {
         if fresh.data.state_revision != state.revision {
             return Err(SignerError::SigningStateChanged);
         }
-        self.sign_verified(fresh).await
+        self.sign_verified(fresh, Some(now_ms)).await
     }
 
     /// Retrieve durable signed commitment evidence for independent recovery.
@@ -959,6 +959,12 @@ impl<S: SignerStore> ChannelSigner<S> {
             .ok_or_else(|| crate::commitment::invalid("missing opening terms"))?
             .lifecycle
             .commitments)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn commitment_state_for_test(&self) -> crate::commitment::CommitmentState {
+        let (_, state) = self.load_signing_state().await.unwrap();
+        state.commitment.unwrap()
     }
 
     /// The commitment lock approved at opening, with empty args.
@@ -1214,7 +1220,7 @@ impl<S: SignerStore> ChannelSigner<S> {
             chain,
         )
         .await?;
-        self.sign_verified(prepared).await
+        self.sign_verified(prepared, None).await
     }
 
     /// Sign a verified close or announcement after review. Other operations require
@@ -1228,7 +1234,7 @@ impl<S: SignerStore> ChannelSigner<S> {
                 "use the intent-specific signing method with verified context",
             ));
         }
-        self.sign_verified(prepared).await
+        self.sign_verified(prepared, None).await
     }
 
     /// Recheck commitment context and expiry at approval time, then atomically persist the
@@ -1277,12 +1283,16 @@ impl<S: SignerStore> ChannelSigner<S> {
         commitment
             .lifecycle
             .record_commitment(&prepared.data.content, context, &review)?;
-        self.sign_inner(prepared.data, Some(commitment)).await
+        self.sign_inner(prepared.data, Some(commitment), Some(now_ms))
+            .await
     }
 
+    /// `now_ms` is the wallet's clock, for a commitment or a revocation: what their signature
+    /// leaves done is dropped (`CommitmentState::prune_settled`).
     async fn sign_verified(
         &self,
         prepared: PreparedSigning,
+        now_ms: Option<u64>,
     ) -> Result<ChannelSignature, SignerError> {
         let state = match prepared.validation {
             PreparedValidation::Commitment { state, .. }
@@ -1291,13 +1301,14 @@ impl<S: SignerStore> ChannelSigner<S> {
             | PreparedValidation::Announcement { state } => Some(state),
             PreparedValidation::Onchain { .. } => None,
         };
-        self.sign_inner(prepared.data, state).await
+        self.sign_inner(prepared.data, state, now_ms).await
     }
 
     async fn sign_inner(
         &self,
         prepared: SigningData,
         commitment_state: Option<crate::commitment::CommitmentState>,
+        now_ms: Option<u64>,
     ) -> Result<ChannelSignature, SignerError> {
         if prepared.channel_key_id != self.channel_key_id {
             return Err(SignerError::PreparedForAnotherChannel);
@@ -1370,6 +1381,9 @@ impl<S: SignerStore> ChannelSigner<S> {
                     .lifecycle
                     .complete(&prepared.content, partial.partial_signature)?;
                 commitment.lifecycle.prune();
+                if let Some(now_ms) = now_ms {
+                    commitment.prune_settled(now_ms);
+                }
             }
             state.commitment = Some(commitment);
         }
@@ -1378,6 +1392,8 @@ impl<S: SignerStore> ChannelSigner<S> {
             content_hash,
             signing_message,
         });
+        keep_recent_updates(&mut state.signed_requests);
+        keep_recent_bound_nonces(&mut state.nonces);
         state.revision = state.revision.checked_add(1).ok_or_else(|| {
             SignerError::CorruptStore("signing-state revision overflow".to_string())
         })?;
@@ -1674,6 +1690,53 @@ fn transaction_pays_script(
         .any(|output| output.lock().as_slice() == script.as_slice())
 }
 
+/// Commitments and revocations kept among the signed requests, and bound nonces kept for exact
+/// retries: the newest of each.
+const UPDATES_KEPT: usize = 64;
+
+/// Keeps every signed request but the commitments and revocations, and the newest `UPDATES_KEPT`
+/// of those. A V2 nonce signs one message only (`StoredNonce::bound_content`), so an older update
+/// dropped here is only no longer answered as a retry.
+fn keep_recent_updates(requests: &mut Vec<StoredSignedRequest>) {
+    let update = |r: &StoredSignedRequest| {
+        matches!(
+            r.intent,
+            SigningIntent::CommitmentTransaction | SigningIntent::Revocation
+        )
+    };
+    let mut excess = requests
+        .iter()
+        .filter(|r| update(r))
+        .count()
+        .saturating_sub(UPDATES_KEPT);
+    requests.retain(|r| {
+        if excess > 0 && update(r) {
+            excess -= 1;
+            false
+        } else {
+            true
+        }
+    });
+}
+
+/// Keeps every unused nonce and the newest `UPDATES_KEPT` bound ones. A dropped bound nonce is
+/// no longer found, so it never signs again, not even its own retry.
+fn keep_recent_bound_nonces(nonces: &mut Vec<StoredNonce>) {
+    let mut excess = nonces
+        .iter()
+        .filter(|n| n.bound_content.is_some())
+        .count()
+        .saturating_sub(UPDATES_KEPT);
+    nonces.retain(|n| {
+        if excess > 0 && n.bound_content.is_some() {
+            excess -= 1;
+            false
+        } else {
+            true
+        }
+    });
+}
+
 /// Signing states already decoded, by their exact stored bytes. Decoding one rebuilds a MuSig2
 /// key aggregation and parses the nonces of every record it keeps, so its cost grows with the
 /// channel's history, and a request loads the state several times. The same bytes always decode
@@ -1879,11 +1942,11 @@ mod tests {
             content,
         };
         let first = restored
-            .sign_inner(data(content.clone(), state.revision), None)
+            .sign_inner(data(content.clone(), state.revision), None, None)
             .await
             .unwrap();
         let replay = restored
-            .sign_inner(data(content.clone(), state.revision), None)
+            .sign_inner(data(content.clone(), state.revision), None, None)
             .await
             .unwrap();
         assert_eq!(format!("{first:?}"), format!("{replay:?}"));
@@ -1895,6 +1958,7 @@ mod tests {
         assert!(restored
             .sign_inner(
                 data(ChannelSigningContent::Musig2(changed), state.revision),
+                None,
                 None
             )
             .await
@@ -1906,6 +1970,7 @@ mod tests {
         assert!(restored
             .sign_inner(
                 data(ChannelSigningContent::Musig2(changed), state.revision),
+                None,
                 None
             )
             .await
@@ -1967,7 +2032,7 @@ mod tests {
             },
             content,
         };
-        signer.sign_inner(data, None).await
+        signer.sign_inner(data, None, None).await
     }
 
     #[tokio::test]
@@ -2184,5 +2249,84 @@ mod tests {
                 Some(SignerError::UnsupportedStoreVersion(version))
             );
         }
+    }
+
+    /// A channel keeps its announcements, its other requests and its newest updates.
+    #[test]
+    fn a_channel_keeps_its_announcements_and_newest_updates() {
+        let request = |intent, n: u8| StoredSignedRequest {
+            intent,
+            content_hash: [n; 32],
+            signing_message: [n; 32],
+        };
+        let mut requests = vec![request(SigningIntent::ChannelAnnouncement, 0)];
+        for n in 1..=100u8 {
+            let intent = if n % 2 == 0 {
+                SigningIntent::Revocation
+            } else {
+                SigningIntent::CommitmentTransaction
+            };
+            requests.push(request(intent, n));
+        }
+        requests.push(request(SigningIntent::CooperativeCloseTransaction, 200));
+        keep_recent_updates(&mut requests);
+        assert_eq!(requests.len(), 1 + UPDATES_KEPT + 1);
+        assert_eq!(requests[0].intent, SigningIntent::ChannelAnnouncement);
+        assert_eq!(requests.last().unwrap().content_hash, [200; 32]);
+        let kept: Vec<u8> = requests[1..=UPDATES_KEPT]
+            .iter()
+            .map(|r| r.content_hash[0])
+            .collect();
+        assert_eq!(kept, (37..=100).collect::<Vec<u8>>(), "the newest updates");
+        let mut few = vec![request(SigningIntent::Revocation, 1)];
+        keep_recent_updates(&mut few);
+        assert_eq!(few.len(), 1);
+    }
+
+    /// Many signatures on, a channel's signed requests and nonces stop growing, and a dropped
+    /// bound nonce never signs again.
+    #[tokio::test]
+    async fn signed_requests_and_bound_nonces_stop_growing() {
+        let f = crate::commitment_tests::Fixture::new(false).await;
+        f.sign(false, 0, f.opening()).await;
+        let first_nonce = {
+            let (_, state) = f.signer.load_signing_state().await.unwrap();
+            state
+                .nonces
+                .iter()
+                .find(|n| n.bound_content.is_some())
+                .unwrap()
+                .clone()
+        };
+        for version in 1..=(UPDATES_KEPT as u64 + 10) {
+            f.sign(false, version, f.opening()).await;
+        }
+        let (_, state) = f.signer.load_signing_state().await.unwrap();
+        assert!(
+            state.signed_requests.len() <= UPDATES_KEPT,
+            "{}",
+            state.signed_requests.len()
+        );
+        assert_eq!(
+            state
+                .nonces
+                .iter()
+                .filter(|n| n.bound_content.is_some())
+                .count(),
+            UPDATES_KEPT
+        );
+        assert!(state
+            .nonces
+            .iter()
+            .all(|n| n.public_nonce != first_nonce.public_nonce));
+        // Unused nonces are never dropped.
+        let mut nonces = state.nonces.clone();
+        let unused = StoredNonce {
+            bound_content: None,
+            ..first_nonce.clone()
+        };
+        nonces.insert(0, unused.clone());
+        keep_recent_bound_nonces(&mut nonces);
+        assert!(nonces.iter().any(|n| n.public_nonce == unused.public_nonce));
     }
 }
