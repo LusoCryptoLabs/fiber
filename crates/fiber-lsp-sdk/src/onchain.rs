@@ -62,6 +62,12 @@ pub struct OnchainSpendAuthorization {
     /// Exact dependencies from trusted network configuration.
     #[serde_as(as = "Vec<fiber_types::EntityHex>")]
     pub cell_deps: Vec<CellDep>,
+    /// The person takes their share while payments are still pending in the cell, knowing that
+    /// whoever takes the second share takes those too (the commitment lock leaves them
+    /// unprotected after it). Only a person's own recovery sets it; a watchtower approval never
+    /// does.
+    #[serde(default)]
+    pub leave_unexpired_payments: bool,
 }
 
 pub(crate) async fn validate<C: ChainVerifier>(
@@ -182,11 +188,13 @@ pub(crate) async fn validate<C: ChainVerifier>(
         {
             return Err(invalid("settlement unlock does not belong to signer"));
         }
-        if remaining.iter().any(|t| {
-            let expiry = u64::from_le_bytes(t[tlc_len - 8..tlc_len].try_into().unwrap())
-                & 0x00ff_ffff_ffff_ffff;
-            now / 1000 <= expiry
-        }) {
+        if !authorization.leave_unexpired_payments
+            && remaining.iter().any(|t| {
+                let expiry = u64::from_le_bytes(t[tlc_len - 8..tlc_len].try_into().unwrap())
+                    & 0x00ff_ffff_ffff_ffff;
+                now / 1000 <= expiry
+            })
+        {
             return Err(invalid("settlement attempted with unexpired TLCs"));
         }
         let amount = u128::from_le_bytes(

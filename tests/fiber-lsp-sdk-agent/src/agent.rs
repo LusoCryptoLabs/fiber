@@ -866,6 +866,7 @@ impl<R: FiberRpc, S: SignerStore> Agent<R, S> {
             fee: total,
             additional_inputs,
             cell_deps: deps,
+            leave_unexpired_payments: false,
         })
     }
 

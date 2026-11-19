@@ -383,6 +383,7 @@ pub(crate) mod tests {
                 fee: 5,
                 additional_inputs: vec![],
                 cell_deps: vec![],
+                leave_unexpired_payments: false,
             },
             Chain {
                 point,

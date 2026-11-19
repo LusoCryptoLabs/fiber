@@ -2,6 +2,9 @@ mod channel;
 mod channel_restart_stress;
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "lsp")]
+mod external_signer_recovery;
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "lsp")]
 pub(crate) mod external_signer_restart;
 mod features;
 mod fee;

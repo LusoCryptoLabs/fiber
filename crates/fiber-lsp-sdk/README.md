@@ -130,6 +130,31 @@ it. Single-key on-chain claims still sign, so the wallet can publish a fully
 signed commitment and take its funds out alone. Channels created after the call
 sign normally; marking again after a later restore stops them too.
 
+## Leaving a channel without the LSP
+
+None of these calls needs a MuSig2 nonce, so they work on a restored signer.
+
+- `ChannelSigner::latest_signed_commitment` returns the newest local
+  commitment the peer signed, with its funding witness. Add the funding lock's
+  cell deps and publish it.
+- `published_record` (ours) or `peer_published_record` (the LSP's copy of a
+  state we signed) finds the record of a commitment on chain.
+- `next_recovery_step` says what to claim next, in the watchtower's order:
+  payments paid to us with their preimage, our expired payments, then the
+  share. `share_now` says what taking the share early leaves at risk
+  (`RecoveryUnlock::ShareNow`). `claim_terms` gives the `since`, payout and,
+  for our expired payments, the absolute time a wallet cell beside it must
+  carry.
+- `recovery_claim` builds and signs one claim; `settle_own_share` is the share
+  of a commitment with no pending payment. `settlement_of` reads the state a
+  descendant cell holds from its lock args; `settlement_after` computes it.
+  Extra inputs share one lock: the destination's are the wallet's own, another
+  lock is a fee sponsor that pays the fee and takes its change back.
+- `penalty_claim` takes the whole cell of a commitment the LSP had revoked,
+  with the newest revocation it signed (`peer_revocation`).
+
+Token channels pay the share and payments in the channel's token.
+
 ## Client-side verification flow
 
 ```text

@@ -956,6 +956,18 @@ impl<S: SignerStore> ChannelSigner<S> {
             .commitments)
     }
 
+    /// The commitment lock approved at opening, with empty args.
+    pub(crate) async fn approved_commitment_lock(
+        &self,
+    ) -> Result<ckb_types::packed::Script, SignerError> {
+        let (_, state) = self.load_signing_state().await?;
+        Ok(state
+            .commitment
+            .ok_or_else(|| crate::commitment::invalid("missing opening terms"))?
+            .parameters
+            .commitment_lock)
+    }
+
     /// Retrieve verified revocation records and complete punishment signatures for recovery.
     pub async fn revocation_records(&self) -> Result<Vec<crate::RevocationRecord>, SignerError> {
         let (_, state) = self.load_signing_state().await?;

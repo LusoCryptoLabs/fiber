@@ -45,6 +45,11 @@ impl Fixture {
     }
 
     pub async fn new(udt: bool) -> Self {
+        Self::scaled(udt, 1).await
+    }
+
+    /// The same channel with every amount multiplied by `scale`, so cells can be paid out.
+    pub async fn scaled(udt: bool, scale: u64) -> Self {
         let store = MemoryStore::default();
         let root = RootSigner::create(RootKey::import([42; 32]).unwrap(), store.clone())
             .await
@@ -67,13 +72,13 @@ impl Fixture {
             .input(CellInput::new(OutPoint::new([7; 32].pack(), 0), 0))
             .output(
                 CellOutput::new_builder()
-                    .capacity(1000u64)
+                    .capacity(1000 * scale)
                     .lock(lock)
                     .type_(type_script.pack())
                     .build(),
             )
             .output_data(if udt {
-                1000u128.to_le_bytes().to_vec().pack()
+                (1000 * u128::from(scale)).to_le_bytes().to_vec().pack()
             } else {
                 Default::default()
             })
@@ -91,11 +96,11 @@ impl Fixture {
                 | ckb_types::core::EpochNumberWithFraction::new(1, 0, 1).full_value())
             .to_le_bytes(),
             epoch_duration_ms: 2000,
-            commitment_fee: 10,
-            local_amount: 400,
-            remote_amount: 600,
-            local_reserved_ckb_amount: if udt { 500 } else { 100 },
-            remote_reserved_ckb_amount: if udt { 500 } else { 100 },
+            commitment_fee: 10 * scale,
+            local_amount: 400 * u128::from(scale),
+            remote_amount: 600 * u128::from(scale),
+            local_reserved_ckb_amount: if udt { 500 } else { 100 } * scale,
+            remote_reserved_ckb_amount: if udt { 500 } else { 100 } * scale,
         };
         signer
             .approve_opening(
@@ -119,10 +124,23 @@ impl Fixture {
 
     pub fn opening(&self) -> SettlementData {
         SettlementData {
-            local_amount: 400,
-            remote_amount: 600,
+            local_amount: self.parameters.local_amount,
+            remote_amount: self.parameters.remote_amount,
             tlcs: vec![],
         }
+    }
+
+    /// Capacity of every commitment output: the funding less the commitment fee.
+    pub fn commitment_capacity(&self) -> u64 {
+        let funding: u64 = self
+            .funding
+            .raw()
+            .outputs()
+            .get(0)
+            .unwrap()
+            .capacity()
+            .unpack();
+        funding - self.parameters.commitment_fee
     }
 
     pub fn terms(&self, inbound: bool) -> PaymentAuthorization {
@@ -229,7 +247,7 @@ impl Fixture {
                     .get(0)
                     .unwrap()
                     .as_builder()
-                    .capacity(990u64)
+                    .capacity(self.commitment_capacity())
                     .lock(lock)
                     .build(),
             )
@@ -1405,7 +1423,7 @@ impl Fixture {
                 .get(0)
                 .unwrap()
                 .as_builder()
-                .capacity(990u64)
+                .capacity(self.commitment_capacity())
                 .lock(Script::default())
                 .build(),
             output_data: self
@@ -1899,6 +1917,7 @@ async fn onchain_claim_checks_live_input_witness_destination_fee_and_maturity() 
         fee: 5,
         additional_inputs: vec![],
         cell_deps: vec![],
+        leave_unexpired_payments: false,
     };
     #[cfg(feature = "json")]
     for policy in [SigningPolicy::Auto, SigningPolicy::Manual] {
@@ -2361,6 +2380,7 @@ async fn onchain_inbound_tlc_requires_exact_preimage_key_and_residual_state() {
             fee: 5,
             additional_inputs: if udt { vec![auxiliary] } else { vec![] },
             cell_deps: vec![],
+            leave_unexpired_payments: false,
         };
         for bad in 0..3 {
             let mut changed = content.clone();
@@ -2757,6 +2777,7 @@ async fn timeout_then_descendant_settlement_rechecks_time_lineage_and_residual()
             fee: 5,
             additional_inputs: vec![auxiliary],
             cell_deps: vec![],
+            leave_unexpired_payments: false,
         };
         for attack in 0..5 {
             let mut changed = content.clone();
@@ -3116,6 +3137,7 @@ async fn prepare_and_sign_onchain_accepts_separate_fee_sponsor_and_rejects_overs
             fee: 5,
             additional_inputs: vec![auxiliary.clone()],
             cell_deps: vec![],
+            leave_unexpired_payments: false,
         };
         let content = OnchainSigningContent {
             key_purpose: OnchainKeyPurpose::Tlc {
@@ -3252,6 +3274,7 @@ async fn prepare_and_sign_onchain_accepts_separate_fee_sponsor_and_rejects_overs
                 fee: 5,
                 additional_inputs: vec![auxiliary.clone()],
                 cell_deps: vec![],
+                leave_unexpired_payments: false,
             };
             assert!(
                 f.signer

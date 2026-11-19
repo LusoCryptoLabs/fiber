@@ -21,6 +21,11 @@ pub use onchain::{ChainVerifier, OnchainSpendAuthorization, VerifiedCell};
 pub mod json;
 mod policy;
 mod protocol;
+mod recovery;
+pub use recovery::{
+    claim_terms, initial_settlement, next_recovery_step, settlement_after, settlement_of,
+    share_now, ClaimTerms, RecoveryStep, RecoveryUnlock,
+};
 mod root_key;
 #[cfg(feature = "json")]
 mod session;
@@ -64,3 +69,5 @@ pub use commitment::{
 
 #[cfg(test)]
 mod commitment_tests;
+#[cfg(test)]
+mod recovery_tests;
