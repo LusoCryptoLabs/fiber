@@ -906,6 +906,87 @@ async fn outgoing_tlc_outside_its_authorization_is_still_refused() {
     }
 }
 
+/// An outgoing TLC may carry up to the authorized amount (routing fees are only known once the
+/// route is); an incoming one must carry exactly the invoice's amount.
+#[tokio::test]
+async fn outgoing_tlc_may_carry_up_to_the_authorized_amount() {
+    // Under the cap: signed, and the TLC's own amount is what settles.
+    let f = Fixture::new(false).await;
+    let mut terms = f.terms(false);
+    terms.amount = 60;
+    f.signer.authorize_payment(terms).await.unwrap();
+    f.sign(false, 0, f.opening()).await;
+    let mut tlc = f.tlc(false, false);
+    tlc.payment_amount = 55;
+    f.sign(
+        false,
+        1,
+        SettlementData {
+            local_amount: 345,
+            remote_amount: 600,
+            tlcs: vec![tlc],
+        },
+    )
+    .await;
+    f.signer
+        .authorize_fulfillment(f.terms(false).payment_hash, [9; 32].into())
+        .await
+        .unwrap();
+    f.sign(
+        false,
+        2,
+        SettlementData {
+            local_amount: 345,
+            remote_amount: 655,
+            tlcs: vec![],
+        },
+    )
+    .await;
+
+    // Over the cap: refused.
+    let f = Fixture::new(false).await;
+    f.signer.authorize_payment(f.terms(false)).await.unwrap();
+    f.sign(false, 0, f.opening()).await;
+    let mut tlc = f.tlc(false, false);
+    tlc.payment_amount = 51;
+    let data = SettlementData {
+        local_amount: 349,
+        remote_amount: 600,
+        tlcs: vec![tlc],
+    };
+    let (content, context) = f.request(false, 1, data).await;
+    f.assert_rejected(content, context, "amount").await;
+
+    // Incoming, less than the invoice: taken in cancelled, its preimage never released.
+    let f = Fixture::new(false).await;
+    f.signer
+        .authorize_invoice(f.terms(true), [9; 32].into())
+        .await
+        .unwrap();
+    f.sign(true, 0, f.opening()).await;
+    f.sign(false, 0, f.opening()).await;
+    for for_remote in [true, false] {
+        let mut tlc = f.tlc(true, for_remote);
+        tlc.payment_amount = 49;
+        let data = SettlementData {
+            local_amount: 400,
+            remote_amount: 551,
+            tlcs: vec![tlc],
+        };
+        f.sign(for_remote, 1, data).await;
+    }
+    assert!(f
+        .signer
+        .authorize_preimage_release(
+            f.terms(true).payment_hash,
+            [9; 32].into(),
+            100,
+            &TestChain::funding(&f)
+        )
+        .await
+        .is_err());
+}
+
 /// Control for the incoming case: an outgoing TLC with no authorization is still refused.
 #[tokio::test]
 async fn an_outgoing_tlc_with_no_authorization_is_refused() {

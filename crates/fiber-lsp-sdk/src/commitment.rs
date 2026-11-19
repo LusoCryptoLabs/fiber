@@ -87,7 +87,9 @@ pub struct PaymentAuthorization {
     pub hash_algorithm: HashAlgorithm,
     /// True for an invoice issued by this wallet, false for an approved payment.
     pub inbound: bool,
-    /// Exact amount in this channel's asset. No implicit fee deduction is allowed.
+    /// Amount in this channel's asset. An incoming payment must carry exactly this; for an
+    /// outgoing one it is the most its TLC may carry, routing fees included, since those are
+    /// only known once the route is. No implicit fee deduction is allowed.
     pub amount: u128,
     /// Last local time (milliseconds) at which a new TLC may be accepted.
     pub expires_at_ms: u64,
@@ -505,7 +507,15 @@ impl CommitmentState {
                     "TLC does not match authorized direction, amount or hash algorithm",
                 ));
             }
-            let matches_terms = terms.hash_algorithm == tlc.algorithm && terms.amount == tlc.amount;
+            // An incoming TLC must carry exactly its invoice's amount. An outgoing one may carry
+            // up to its authorization, routing fees included, since those are only known once
+            // the route is.
+            let matches_terms = terms.hash_algorithm == tlc.algorithm
+                && if tlc.inbound {
+                    terms.amount == tlc.amount
+                } else {
+                    tlc.amount <= terms.amount
+                };
             let within_limits = other.is_some()
                 || (now_ms < terms.expires_at_ms
                     && (tlc.expiry / 1000) * 1000
