@@ -200,6 +200,37 @@ impl LspServiceState {
         Ok(channels)
     }
 
+    /// Why no channel of Public T's to the tenant can ever carry this delivery, if none can: the
+    /// amount is more than the local balance of each of them in the delivery's asset (TLCs on
+    /// their way not counted back). None when no such channel is known: dispatch decides.
+    fn lacks_room(&self, delivery: &LspPaymentDelivery) -> Result<Option<String>, String> {
+        let amount = delivery.request.amount_to_forward;
+        let mut channel_ids = vec![delivery.private_channel_id];
+        channel_ids.extend(
+            self.tenant_delivery_channels(&delivery.tenant_id)?
+                .into_iter()
+                .map(|channel| channel.channel_id),
+        );
+        let mut room: Option<u128> = None;
+        for channel_id in channel_ids {
+            let Some(channel) = self.watchtower_store.get_channel_actor_state(&channel_id) else {
+                continue;
+            };
+            if channel.funding_udt_type_script != delivery.request.udt_type_script
+                || matches!(
+                    channel.state,
+                    ChannelState::Closed(_) | ChannelState::ShuttingDown(_)
+                )
+            {
+                continue;
+            }
+            room = Some(room.unwrap_or(0).max(channel.get_local_balance()));
+        }
+        Ok(room.filter(|room| amount > *room).map(|room| {
+            format!("the tenant's channel can take {room} at most, and this payment is {amount}")
+        }))
+    }
+
     fn tenant_status(&self, record: crate::lsp::HostedTenantRecord) -> HostedTenantStatus {
         let runtime_status = if self.supervisor.is_active(&record.tenant_id) {
             TenantRuntimeStatus::Active
@@ -1065,6 +1096,23 @@ impl LspService {
                 error
             );
             LspServiceState::schedule_delivery_retry(&myself, key, delivery.buffer_deadline);
+            return Ok(());
+        }
+
+        // Only the tenant spending would make room on its channel. Waiting for that keeps the
+        // payer's money in flight until the buffer deadline, and the dispatch is retried every
+        // second meanwhile; fail it now and let the payer try again later.
+        if let Some(reason) = state.lacks_room(&delivery)? {
+            let delivery = state.delivery_manager.transition_with_error(
+                &key,
+                LspPaymentDeliveryStatus::SettlingUpstream {
+                    payment_status: PaymentStatus::Failed,
+                    failure: Some(reason.clone()),
+                },
+                Some((reason, Some(TlcErrorCode::TemporaryChannelFailure))),
+                now,
+            )?;
+            Self::finish_failed_delivery(&myself, state, delivery).await?;
             return Ok(());
         }
 

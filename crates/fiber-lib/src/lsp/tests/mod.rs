@@ -2274,6 +2274,8 @@ impl BufferedDeliveryTest {
         channel.remote_pubkey = self.tenant.tenant_pubkey;
         channel.remote_channel_public_keys = Some(channel.local_channel_public_keys.clone());
         channel.funding_udt_type_script = asset;
+        // Room on Public T's side for the request, so dispatch is not refused for lack of it.
+        channel.to_local_amount = 1_000_000;
         self.store.insert_channel_actor_state(channel.clone());
         self.store
             .namespaced(NodeNamespace::hosted_tenant(self.tenant.tenant_id.as_str()))

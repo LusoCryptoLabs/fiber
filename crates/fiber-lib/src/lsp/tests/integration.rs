@@ -2041,6 +2041,169 @@ async fn biscuit_tenant_context_routes_standard_rpc_to_hosted_runtime() {
 }
 
 #[tokio::test]
+async fn hosted_payment_fails_at_once_when_the_tenant_has_no_room() {
+    init_tracing();
+
+    let mut payer = NetworkNode::new_with_node_name("lsp-room-payer").await;
+    let mut public_t = NetworkNode::new_with_node_name("lsp-room-public-t").await;
+    let mut tenant = NetworkNode::new_with_node_name("lsp-room-tenant-u1").await;
+    payer.connect_to(&mut public_t).await;
+    let root_signer = test_root_signer_for_name(TENANT_ID);
+    let tenant_id = TenantId::from_root_signer_pubkey(&root_signer.pubkey());
+    connect_in_process(&public_t, &tenant).await;
+
+    let root = tempdir().expect("temporary LSP directory");
+    let config = lsp_config(root.path().join("lsp"));
+    let lsp_store = public_t.store.namespaced(NodeNamespace::lsp_metadata());
+    let starts = Arc::new(AtomicUsize::new(0));
+    let tenant_record = HostedTenantRecord {
+        tenant_id: tenant_id.clone(),
+        root_signer_pubkey: Some(root_signer.pubkey()),
+        tenant_pubkey: tenant.pubkey,
+        created_at: crate::now_timestamp_as_millis_u64(),
+    };
+    let runtime_factory = Arc::new(ExistingRuntimeFactory::single(
+        tenant_record,
+        tenant.network_actor.clone(),
+        None,
+        starts.clone(),
+    ));
+    let root_actor = get_test_root_actor().await;
+    let lsp_actor = Actor::spawn_linked(
+        None,
+        LspService,
+        LspServiceArgs {
+            config,
+            public_node_id: public_t.pubkey,
+            public_network_actor: public_t.network_actor.clone(),
+            store: lsp_store,
+            runtime_factory,
+            signing_key: public_t.private_key.clone(),
+            token_issuer: super::test_token_issuer(),
+            watchtower_store: public_t.store.clone(),
+            signing_events: public_t.signing_events.clone(),
+        },
+        root_actor.get_cell(),
+    )
+    .await
+    .expect("start LSP service")
+    .0;
+    public_t
+        .network_actor
+        .send_message(NetworkActorMessage::new_command(
+            PublicNetworkCommand::SetDeliveryPort(crate::lsp::LspDeliveryPort::new(
+                lsp_actor.clone(),
+            )),
+        ))
+        .expect("attach LSP service to Public T");
+
+    let mut rpc_config = gen_rpc_config();
+    rpc_config.enabled_modules = vec!["lsp".to_string()];
+    let crate::rpc::server::RpcServer {
+        handle: rpc_handle,
+        http_address: rpc_addr,
+        ..
+    } = start_rpc(
+        rpc_config,
+        None,
+        None,
+        None,
+        None,
+        Some(lsp_actor.clone()),
+        public_t.store.clone(),
+        None,
+        None,
+        root_actor.get_cell(),
+        None,
+        Default::default(),
+        #[cfg(debug_assertions)]
+        None,
+        #[cfg(debug_assertions)]
+        None,
+    )
+    .await
+    .expect("start LSP RPC server");
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{rpc_addr}"))
+        .expect("build LSP RPC client");
+
+    register_authenticated_network_tenant(&lsp_actor, public_t.pubkey, &root_signer).await;
+    establish_channel_between_nodes(
+        &mut payer,
+        &mut public_t,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+    // Public T's side of the tenant's channel: barely more than its reserve, less than the
+    // payment below.
+    let (private_channel_id, _) = establish_channel_between_nodes(
+        &mut public_t,
+        &mut tenant,
+        ChannelParameters {
+            public: false,
+            node_a_funding_amount: MIN_RESERVED_CKB + 1_000,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_until_node_supports_trampoline_routing(&payer, &public_t).await;
+    wait_for_tenant_channel(&client, &tenant_id, true).await;
+
+    let amount = 3 * MIN_RESERVED_CKB;
+    let preimage = gen_rand_sha256_hash();
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(amount))
+        .payment_preimage(preimage)
+        .payee_pub_key(tenant.pubkey.into())
+        .expiry_time(Duration::from_secs(60 * 60))
+        .trampoline_route_hint(public_t.pubkey.into())
+        .build_with_sign(|message| SECP256K1.sign_ecdsa_recoverable(message, &tenant.private_key.0))
+        .expect("build hosted invoice");
+    tenant.insert_invoice(invoice.clone(), Some(preimage));
+    let payment_hash = *invoice.payment_hash();
+    ractor::call!(lsp_actor, |reply| LspServiceMessage::RegisterInvoice {
+        tenant_id: tenant_id.clone(),
+        invoice: invoice.clone(),
+        buffer_duration_ms: Some(BUFFER_DURATION_MS),
+        reply,
+    })
+    .expect("register hosted invoice reply")
+    .expect("register hosted invoice");
+
+    let response = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(amount / 10),
+            ..Default::default()
+        })
+        .await
+        .expect("start hosted payment");
+    assert_eq!(response.payment_hash, payment_hash);
+
+    // Failed back well before the buffer deadline (two minutes here), not retried until then.
+    let started = std::time::Instant::now();
+    let failed =
+        wait_for_delivery_status(&client, payment_hash, LspPaymentDeliveryStatus::Failed).await;
+    assert_eq!(failed.private_channel_id, private_channel_id.into());
+    payer.wait_until_failed(payment_hash).await;
+    assert!(started.elapsed() < Duration::from_secs(BUFFER_DURATION_MS / 1_000 / 2));
+    assert_ne!(
+        tenant.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Paid)
+    );
+
+    rpc_handle.stop().expect("stop LSP RPC server");
+    rpc_handle.stopped().await;
+    lsp_actor.stop(Some("integration test complete".to_string()));
+}
+
+#[tokio::test]
 async fn hosted_payment_buffers_offline_private_channel_and_resumes_via_rpc() {
     init_tracing();
 
