@@ -10443,11 +10443,12 @@ where
         myself: ActorRef<Self::Msg>,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
-        state.persist_live_channels_offline_for_shutdown();
         myself
             .get_cell()
             .stop_children_and_wait(Some("Hosted tenant actor stopped".to_string()), None)
             .await;
+        // Re-read only after channel writers stop, so an older snapshot cannot overwrite progress.
+        state.persist_live_channels_offline_for_shutdown();
         Ok(())
     }
 

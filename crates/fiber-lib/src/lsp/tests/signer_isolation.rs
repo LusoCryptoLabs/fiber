@@ -1574,3 +1574,149 @@ async fn a_tenant_request_reaches_the_tenant_backend_and_not_the_public_node() {
         .await
         .expect("the public node still generates its own preimage");
 }
+
+/// The hosted tenant actor marks its channels offline only after its channel actors stopped, so
+/// a channel's last save is not replaced by an older snapshot (as the network actor does).
+#[tokio::test]
+async fn hosted_tenant_shutdown_marks_channels_offline_after_final_child_write() {
+    use crate::fiber::channel::ChannelActorState;
+    use crate::fiber::ChannelConnectivityState;
+    use crate::store::Store;
+    use ractor::{ActorProcessingErr, ActorRef};
+    use tokio::sync::oneshot;
+
+    // Stands in for a channel actor whose last save lands while the tenant actor stops.
+    struct FinalChannelWriter;
+    struct FinalWriteState {
+        channel: ractor::ActorCell,
+        store: Store,
+        snapshot: Option<ChannelActorState>,
+        started: Option<oneshot::Sender<()>>,
+        release: Option<oneshot::Receiver<()>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Actor for FinalChannelWriter {
+        type Msg = ();
+        type State = FinalWriteState;
+        type Arguments = FinalWriteState;
+
+        async fn pre_start(
+            &self,
+            _: ActorRef<Self::Msg>,
+            state: Self::Arguments,
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(state)
+        }
+
+        async fn post_stop(
+            &self,
+            _: ActorRef<Self::Msg>,
+            state: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            state
+                .channel
+                .wait(Some(Duration::from_secs(5)))
+                .await
+                .unwrap();
+            state.started.take().unwrap().send(()).unwrap();
+            state.release.take().unwrap().await.unwrap();
+            state
+                .store
+                .insert_channel_actor_state(state.snapshot.take().unwrap());
+            Ok(())
+        }
+    }
+
+    let fixture = TestLspFixture::new("tenant-final-write").await;
+    let (tenant_id, _, _, client) = fixture.register_tenant(1).await;
+    let (channel_id, signer) = open_hosted_external_channel(&fixture, &client).await;
+    signer.finish_opening(&fixture.public_t, channel_id).await;
+    let tenant_store = fixture
+        .public_t
+        .store
+        .namespaced(NodeNamespace::hosted_tenant(tenant_id.as_str()));
+
+    let tenant_names: Vec<_> = ractor::registry::registered()
+        .into_iter()
+        .filter(|name| name.starts_with("HostedTenant "))
+        .collect();
+    assert_eq!(
+        tenant_names.len(),
+        1,
+        "one hosted tenant actor: {tenant_names:?}"
+    );
+    let tenant = ractor::registry::where_is(tenant_names[0].clone()).expect("tenant actor");
+    let channel = tenant
+        .get_children()
+        .into_iter()
+        .find(|child| {
+            child
+                .get_name()
+                .is_some_and(|name| name.starts_with("Channel-"))
+        })
+        .expect("the tenant's channel actor");
+
+    let mut latest = wait_for_tenant_channel_online(&tenant_store, channel_id).await;
+    latest.tlc_state.offered_tlcs.next_tlc_id = 1765;
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let (_writer, writer_task) = Actor::spawn_linked(
+        None,
+        FinalChannelWriter,
+        FinalWriteState {
+            channel,
+            store: tenant_store.clone(),
+            snapshot: Some(latest),
+            started: Some(started_tx),
+            release: Some(release_rx),
+        },
+        tenant.clone(),
+    )
+    .await
+    .unwrap();
+    let stopping = tenant.clone();
+    let shutdown = tokio::spawn(async move { stopping.stop_and_wait(None, None).await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let marked_offline_early = tenant_store
+        .get_channel_actor_state(&channel_id)
+        .unwrap()
+        .connectivity_state
+        == ChannelConnectivityState::Offline;
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .unwrap()
+        .unwrap();
+    writer_task.await.unwrap();
+
+    assert!(
+        !marked_offline_early,
+        "do not race the channel's final write"
+    );
+    let stored = tenant_store.get_channel_actor_state(&channel_id).unwrap();
+    assert_eq!(stored.tlc_state.offered_tlcs.next_tlc_id, 1765);
+    assert_eq!(stored.connectivity_state, ChannelConnectivityState::Offline);
+    assert!(stored.reestablishing);
+}
+
+async fn wait_for_tenant_channel_online(
+    store: &crate::store::Store,
+    channel_id: Hash256,
+) -> crate::fiber::channel::ChannelActorState {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(state) = store.get_channel_actor_state(&channel_id) {
+                if state.connectivity_state == crate::fiber::ChannelConnectivityState::Online {
+                    return state;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the tenant's channel is online")
+}
