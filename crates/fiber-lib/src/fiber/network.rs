@@ -9304,6 +9304,47 @@ where
         Ok(channel)
     }
 
+    /// A force close lives only in the actor that sends it: one the pool refused or dropped was
+    /// never sent again after a restart, and the channel waited for good. On startup, each
+    /// channel waiting for its force close sends it again, rebuilt from the store; the in-flight
+    /// actor checks the chain first and sends it until it is on chain or its input is spent by
+    /// another transaction. A cooperative close is sent again by the restored channel actor.
+    async fn send_waiting_closings_again(&mut self) {
+        for (pubkey, channel_id, channel_state) in self.store.get_channel_states(None) {
+            if !matches!(channel_state, ChannelState::ShuttingDown(flags)
+                if flags.contains(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION))
+            {
+                continue;
+            }
+            let Some(state) = self.store.get_channel_actor_state(&channel_id) else {
+                continue;
+            };
+            match state.force_close_to_send_again().await {
+                Ok(Some(tx)) => {
+                    info!(
+                        "Channel {:?} waits for its force close {:?}: sending it again",
+                        channel_id,
+                        tx.hash()
+                    );
+                    if let Err(err) = self
+                        .send_tx(tx, InFlightCkbTxKind::Closing(pubkey, channel_id, true))
+                        .await
+                    {
+                        error!(
+                            "failed to send the closing tx of {:?} again: {}",
+                            channel_id, err
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => warn!(
+                    "Channel {:?} waits for its force close, which cannot be sent again: {:?}",
+                    channel_id, err
+                ),
+            }
+        }
+    }
+
     async fn restore_persisted_offline_channels(&mut self) -> HashSet<PaymentSessionKey> {
         let mut payment_hashes = self.store.reconcile_attempts_channel_index();
         for (pubkey, channel_id, _channel_state) in self.store.get_channel_states(None) {
@@ -10297,6 +10338,7 @@ where
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
         state.restore_persisted_offline_channels().await;
+        Box::pin(state.send_waiting_closings_again()).await;
         myself.send_interval(CHECK_CHANNELS_INTERVAL, || {
             FiberActorMessage::new_command(FiberActorCommand::CheckChannels)
         });
@@ -10758,6 +10800,7 @@ where
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
         let payment_hashes = state.fiber.restore_persisted_offline_channels().await;
+        Box::pin(state.fiber.send_waiting_closings_again()).await;
 
         // MAINTAINING_CONNECTIONS_INTERVAL is long, we need to trigger when start
         myself

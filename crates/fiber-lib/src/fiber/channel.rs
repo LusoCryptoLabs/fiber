@@ -10246,6 +10246,27 @@ impl ChannelActorState {
         Ok(tx.into_view())
     }
 
+    /// The force close this channel published and waits for, rebuilt from its state: the latest
+    /// commitment. None when the channel waits for no force close; a cooperative close is sent
+    /// again by the channel actor when it is restored (`progress_close_v2`).
+    pub(crate) async fn force_close_to_send_again(
+        &self,
+    ) -> Result<Option<TransactionView>, ProcessingChannelError> {
+        if !matches!(self.state, ChannelState::ShuttingDown(flags)
+            if flags.contains(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION))
+        {
+            return Ok(None);
+        }
+        self.ensure_v2_not_quarantined()?;
+        let cooperative = self.session.closing.as_ref().is_some_and(|close| {
+            !close.superseded_by_force_close && close.remote_response.is_some()
+        });
+        if cooperative {
+            return Ok(None);
+        }
+        Ok(Some(self.get_latest_commitment_transaction().await?))
+    }
+
     fn get_delay_epoch_as_lock_args_bytes(&self) -> [u8; 8] {
         let since = Since::new(
             SinceType::EpochNumberWithFraction,

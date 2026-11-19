@@ -15066,3 +15066,162 @@ async fn test_v2_crossed_rounds_do_not_storm_commitments() {
         "commitment rounds stormed: {max_rounds} rounds in 4s after the reconnect"
     );
 }
+
+/// A pool that refuses every transaction while `refusing` is set, as a CKB node whose least fee
+/// rate is above theirs does in a flood, and keeps the refusal as the node does.
+#[derive(Clone, Debug)]
+struct RefusingPool {
+    refusing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl MockChainActorMiddleware for RefusingPool {
+    async fn handle(
+        &mut self,
+        _inner_self: ActorRef<CkbChainMessage>,
+        message: CkbChainMessage,
+        state: &mut MockChainActorState,
+    ) -> Result<Option<CkbChainMessage>, ActorProcessingErr> {
+        match message {
+            CkbChainMessage::SendTx(tx, reply)
+                if self.refusing.load(std::sync::atomic::Ordering::SeqCst) =>
+            {
+                let tx_hash: Hash256 = tx.hash().into();
+                let status = TxStatus::Rejected("mock: under the pool's min fee rate".to_string());
+                let mut guard = state.shared.write().unwrap();
+                guard.txs.insert(
+                    tx_hash,
+                    crate::ckb::GetTxResponse {
+                        transaction: Some(tx),
+                        tx_status: status.clone(),
+                    },
+                );
+                guard
+                    .tx_notifications
+                    .send(crate::ckb::tests::test_utils::MockTxNotification::Tx(
+                        crate::ckb::CkbTxTracingResult::new(tx_hash, status),
+                    ));
+                drop(guard);
+                let _ = reply.send(Err(ckb_sdk::RpcError::Other(anyhow::anyhow!(
+                    "PoolRejectedTransactionByMinFeeRate: mock"
+                ))));
+                Ok(None)
+            }
+            _ => Ok(Some(message)),
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn MockChainActorMiddleware> {
+        Box::new(self.clone())
+    }
+}
+
+async fn refusing_pool_nodes(
+    refusing: &Arc<std::sync::atomic::AtomicBool>,
+) -> (NetworkNode, NetworkNode, Hash256) {
+    let middleware = RefusingPool {
+        refusing: refusing.clone(),
+    };
+    let mut nodes = Vec::new();
+    for i in 0..2 {
+        let builder = NetworkNodeConfigBuilder::new()
+            .node_name(Some(format!("refusing-pool-node-{}", i)))
+            .base_dir_prefix(&format!("test-refusing-pool-node-{}-", i))
+            .mock_chain_actor_middleware(Box::new(middleware.clone()));
+        nodes.push(NetworkNode::new_with_config(builder.build()).await);
+    }
+    let [mut node_a, mut node_b]: [NetworkNode; 2] = nodes.try_into().expect("2 nodes");
+    node_a.connect_to(&mut node_b).await;
+    let (channel_id, _) = establish_channel_between_nodes(
+        &mut node_a,
+        &mut node_b,
+        ChannelParameters {
+            public: false,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+    (node_a, node_b, channel_id)
+}
+
+fn waits_for_its_close(node: &NetworkNode, channel_id: Hash256) -> bool {
+    matches!(node.get_channel_actor_state(channel_id).state,
+        ChannelState::ShuttingDown(flags) if flags.contains(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION))
+}
+
+/// The close the pool refused, then node A started again once the pool is quiet, its peer away:
+/// the channel closes with the transaction it published. Before, a restart never sent it again and
+/// the channel waited for good.
+async fn refused_close_lands_after_a_restart(force: bool) {
+    init_tracing();
+    let refusing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (mut node_a, mut node_b, channel_id) = refusing_pool_nodes(&refusing).await;
+    refusing.store(true, std::sync::atomic::Ordering::SeqCst);
+    call!(node_a.network_actor, |rpc_reply| {
+        NetworkActorMessage::new_command(FiberActorCommand::ControlFiberChannel(
+            ChannelCommandWithId {
+                channel_id,
+                command: ChannelCommand::Shutdown(
+                    ShutdownCommand {
+                        close_script: None,
+                        fee_rate: if force {
+                            None
+                        } else {
+                            Some(FeeRate::from_u64(DEFAULT_FEE_RATE))
+                        },
+                        force,
+                    },
+                    rpc_reply,
+                ),
+            },
+        ))
+    })
+    .expect("node_a alive")
+    .expect("shutdown asked");
+    wait_until_timeout(10_000, || waits_for_its_close(&node_a, channel_id)).await;
+    assert!(
+        waits_for_its_close(&node_a, channel_id),
+        "the close is published and refused"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(waits_for_its_close(&node_a, channel_id));
+
+    // The peer is away (a wallet closed), so nothing but A itself can send the close again.
+    node_b.stop().await;
+    node_a.stop().await;
+    refusing.store(false, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    node_a.start().await;
+
+    wait_until_timeout(15_000, || {
+        matches!(
+            node_a.get_channel_actor_state(channel_id).state,
+            ChannelState::Closed(_)
+        )
+    })
+    .await;
+    let state = node_a.get_channel_actor_state(channel_id).state;
+    match (force, state) {
+        (true, ChannelState::Closed(flags)) => assert!(
+            flags.contains(CloseFlags::UNCOOPERATIVE_LOCAL),
+            "closed by its own commitment: {flags:?}"
+        ),
+        (false, ChannelState::Closed(flags)) => assert!(
+            flags.contains(CloseFlags::COOPERATIVE),
+            "closed cooperatively, not by a commitment: {flags:?}"
+        ),
+        (_, state) => panic!("force {force}: still {state:?} after a restart"),
+    }
+}
+
+#[tokio::test]
+async fn test_refused_force_close_lands_after_a_restart() {
+    refused_close_lands_after_a_restart(true).await;
+}
+
+#[tokio::test]
+async fn test_refused_cooperative_close_lands_after_a_restart() {
+    refused_close_lands_after_a_restart(false).await;
+}

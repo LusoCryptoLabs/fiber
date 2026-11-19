@@ -30,6 +30,20 @@ fn reports_send_error(kind: &InFlightCkbTxKind, err: &RpcError) -> bool {
         && (matches!(kind, InFlightCkbTxKind::Funding(_)) || !crate::ckb::is_pool_conflict(err))
 }
 
+/// Most send intervals a closing transaction the pool refused waits before it is sent again: the
+/// wait doubles from none (the next interval) to this.
+pub(crate) const CLOSING_RESEND_MAX_WAIT: u32 = 7;
+
+/// A closing transaction the pool refused or dropped, sent again until it is on chain or its input
+/// is spent by another committed transaction.
+#[derive(Debug, Default)]
+struct ClosingResend {
+    /// Times sent again so far.
+    sent: u32,
+    /// Send intervals still to wait before the next send.
+    wait: u32,
+}
+
 // tx index is not returned on older ckb version, using dummy tx index instead.
 // Waiting for https://github.com/nervosnetwork/ckb/pull/4583/ to be released.
 const DUMMY_FUNDING_TX_INDEX: u32 = 0;
@@ -65,6 +79,7 @@ pub struct InFlightCkbTxActorState {
     watched_inputs: Vec<OutPoint>,
     only_abort_on_input_spent: bool,
     result: Option<CkbTxTracingResult>,
+    closing_resend: Option<ClosingResend>,
 }
 
 impl InFlightCkbTxActorState {
@@ -130,6 +145,7 @@ where
             watched_inputs,
             only_abort_on_input_spent: args.only_abort_on_input_spent,
             result: None,
+            closing_resend: None,
         })
     }
 
@@ -169,6 +185,9 @@ where
                 {
                     return Ok(());
                 }
+                if self.keeps_closing(&myself, state, &result)? {
+                    return Ok(());
+                }
                 state.result = Some(result.clone());
                 self.report_tracing_result(myself, result).await
             }
@@ -191,6 +210,12 @@ where
                     state.transaction = Some(tx);
                     if should_send_tx {
                         self.send_tx_interval(myself).await?;
+                    } else if let Some(resend) = state.closing_resend.as_mut() {
+                        // The close asked again: send it now, not at the end of the wait.
+                        resend.wait = 0;
+                        myself.send_message(InFlightCkbTxActorMessage::Internal(
+                            InternalMessage::SendTx,
+                        ))?;
                     }
                 } else {
                     tracing::error!("expected tx hash {}, got {}", self.tx_hash, tx_hash);
@@ -280,6 +305,47 @@ where
         Ok(())
     }
 
+    /// A closing transaction the pool refused or dropped is not final: it is kept and sent again
+    /// (`send_closing_again`) until it is on chain or another committed transaction spent its
+    /// input. Before, a refusal was only logged as failed and the close was never sent again.
+    fn keeps_closing(
+        &self,
+        myself: &ActorRef<InFlightCkbTxActorMessage>,
+        state: &mut InFlightCkbTxActorState,
+        result: &CkbTxTracingResult,
+    ) -> Result<bool, ActorProcessingErr> {
+        if !matches!(self.tx_kind, InFlightCkbTxKind::Closing(..))
+            || matches!(result.tx_status, TxStatus::Committed(..))
+            || result.watched_input_spent
+        {
+            return Ok(false);
+        }
+        let Some(tx) = state.transaction.as_ref() else {
+            return Ok(false);
+        };
+        let first = state.closing_resend.is_none();
+        state
+            .closing_resend
+            .get_or_insert_with(ClosingResend::default);
+        if first {
+            tracing::warn!(
+                "Closing transaction {} ({:?}) is {:?}: sending it again until it is on chain or its input is spent",
+                self.tx_hash,
+                self.tx_kind,
+                result.tx_status,
+            );
+            // From now on only a commit or a spent input ends the wait.
+            state.only_abort_on_input_spent = true;
+            for input in tx.input_pts_iter() {
+                if !state.watched_inputs.contains(&input) {
+                    state.watched_inputs.push(input);
+                }
+            }
+            self.spawn_tracer(myself, state.tracer_mask(), state.watched_inputs.clone())?;
+        }
+        Ok(true)
+    }
+
     async fn start(
         &self,
         myself: ActorRef<InFlightCkbTxActorMessage>,
@@ -330,11 +396,21 @@ where
             Some(tx) => tx,
             None => return Ok(()),
         };
+        if let Some(resend) = state.closing_resend.as_mut() {
+            // Wait out the backoff of a closing the pool refused.
+            if resend.wait > 0 {
+                resend.wait -= 1;
+                return Ok(());
+            }
+        }
         tracing::debug!(
             "Executing send_tx for {} ({:?})",
             self.tx_hash,
             self.tx_kind
         );
+        // A closing the node once refused is broadcast again: the node keeps the refusal, not
+        // the transaction.
+        let closing = matches!(self.tx_kind, InFlightCkbTxKind::Closing(..));
 
         // Check the current tx status before broadcasting. The tx may already
         // be committed on chain (e.g. after a restart of the node that
@@ -344,6 +420,7 @@ where
         // status rather than re-broadcasting.
         match self.chain_client.get_transaction(self.tx_hash.into()).await {
             Ok(response) => match response.tx_status {
+                TxStatus::Rejected(_) if closing => {}
                 TxStatus::Committed(..) | TxStatus::Rejected(_) => {
                     tracing::debug!(
                         "Skipping broadcast for tx {} ({:?}): already {:?}",
@@ -366,6 +443,16 @@ where
             }
         }
 
+        if let Some(resend) = state.closing_resend.as_mut() {
+            resend.sent += 1;
+            resend.wait = ((1u32 << resend.sent.min(8)) - 1).min(CLOSING_RESEND_MAX_WAIT);
+            tracing::info!(
+                "Sending closing transaction {} ({:?}) again, time {}",
+                self.tx_hash,
+                self.tx_kind,
+                resend.sent,
+            );
+        }
         match ractor::call_t!(
             self.chain_actor,
             CkbChainMessage::SendTx,

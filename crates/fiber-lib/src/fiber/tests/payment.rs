@@ -8099,6 +8099,46 @@ async fn test_forwarded_payment_relays_remove_to_upstream() {
     );
 }
 
+/// A pool that keeps each transaction spending `input` pending, never committed.
+#[cfg(feature = "watchtower")]
+#[derive(Clone, Debug)]
+struct PendingInPool {
+    input: OutPoint,
+}
+
+#[cfg(feature = "watchtower")]
+#[async_trait::async_trait]
+impl crate::ckb::tests::test_utils::MockChainActorMiddleware for PendingInPool {
+    async fn handle(
+        &mut self,
+        _inner_self: ractor::ActorRef<crate::ckb::CkbChainMessage>,
+        message: crate::ckb::CkbChainMessage,
+        state: &mut crate::ckb::tests::test_utils::MockChainActorState,
+    ) -> Result<Option<crate::ckb::CkbChainMessage>, ractor::ActorProcessingErr> {
+        match message {
+            crate::ckb::CkbChainMessage::SendTx(tx, reply)
+                if tx.input_pts_iter().any(|input| input == self.input) =>
+            {
+                let tx_hash: InternalHash256 = tx.hash().into();
+                state.shared.write().unwrap().txs.insert(
+                    tx_hash,
+                    crate::ckb::GetTxResponse {
+                        transaction: Some(tx),
+                        tx_status: TxStatus::Pending,
+                    },
+                );
+                let _ = reply.send(Ok(()));
+                Ok(None)
+            }
+            _ => Ok(Some(message)),
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn crate::ckb::tests::test_utils::MockChainActorMiddleware> {
+        Box::new(self.clone())
+    }
+}
+
 #[cfg(feature = "watchtower")]
 #[tokio::test]
 async fn test_onchain_settlement_restart_restores_upstream_waiting_commitment_actor() {
@@ -8189,6 +8229,15 @@ async fn test_onchain_settlement_restart_restores_upstream_waiting_commitment_ac
         )
         .await;
 
+    // The upstream commitment waits in the pool: node 1 sends a waiting force close again when it
+    // starts, and the mock chain would otherwise commit it at once.
+    let upstream_funding = node_1
+        .get_channel_actor_state(channels[0])
+        .get_funding_transaction_outpoint()
+        .expect("upstream funding outpoint");
+    node_1.mock_chain_actor_middleware = Some(Box::new(PendingInPool {
+        input: upstream_funding,
+    }));
     node_1.restart().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
 

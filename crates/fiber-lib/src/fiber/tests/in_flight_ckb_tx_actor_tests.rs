@@ -1,6 +1,6 @@
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 
 use ckb_jsonrpc_types::JsonBytes;
@@ -18,6 +18,7 @@ use crate::ckb::{
     CkbChainMessage, CkbTxTracingActor, CkbTxTracingArguments, CkbTxTracingMessage,
     CkbTxTracingResult,
 };
+use crate::fiber::in_flight_ckb_tx_actor::InternalMessage;
 use crate::fiber::{
     FiberActorEvent, FiberActorMessage, FiberActorRef, InFlightCkbTxActor,
     InFlightCkbTxActorArguments, InFlightCkbTxActorMessage, InFlightCkbTxKind, NetworkActorMessage,
@@ -38,8 +39,44 @@ fn permanent_send_tx_error() -> RpcError {
     ))
 }
 
+/// CKB's PoolRejectedTransactionByMinFeeRate: the pool asks more than the transaction pays.
+fn min_fee_rate_refusal() -> RpcError {
+    RpcError::Rpc(jsonrpc_core::Error {
+        code: jsonrpc_core::ErrorCode::ServerError(-1104),
+        message: "PoolRejectedTransactionByMinFeeRate: The min fee rate is 30000".to_string(),
+        data: None,
+    })
+}
+
+/// The send error the test can change while the actor runs.
+type SharedSendError = Arc<Mutex<Option<fn() -> RpcError>>>;
+
+/// What the test changes while the actor runs: the status the node gives and the send error.
+#[derive(Clone)]
+struct Controls {
+    tx_status: Arc<Mutex<TxStatus>>,
+    send_tx_error: SharedSendError,
+}
+
+impl Controls {
+    fn new(tx_status: TxStatus, send_tx_error: Option<fn() -> RpcError>) -> Self {
+        Self {
+            tx_status: Arc::new(Mutex::new(tx_status)),
+            send_tx_error: Arc::new(Mutex::new(send_tx_error)),
+        }
+    }
+
+    fn set_status(&self, status: TxStatus) {
+        *self.tx_status.lock().unwrap() = status;
+    }
+
+    fn set_send_tx_error(&self, error: Option<fn() -> RpcError>) {
+        *self.send_tx_error.lock().unwrap() = error;
+    }
+}
+
 struct MockChainClient {
-    tx_status: TxStatus,
+    tx_status: Arc<Mutex<TxStatus>>,
 }
 
 #[async_trait::async_trait]
@@ -47,7 +84,7 @@ impl CkbChainClient for MockChainClient {
     async fn get_transaction(&self, _hash: H256) -> Result<GetTxResponse, anyhow::Error> {
         Ok(GetTxResponse {
             transaction: None,
-            tx_status: self.tx_status.clone(),
+            tx_status: self.tx_status.lock().unwrap().clone(),
         })
     }
 
@@ -81,7 +118,7 @@ impl CkbChainClient for MockChainClient {
 
 struct TestChainState {
     tracing_actor: ActorRef<CkbTxTracingMessage>,
-    send_tx_error: Option<fn() -> RpcError>,
+    send_tx_error: SharedSendError,
     send_tx_calls: Arc<AtomicUsize>,
     report_send_tx_error_calls: Arc<AtomicUsize>,
 }
@@ -111,7 +148,8 @@ impl Actor for TestChainActor {
         match message {
             CkbChainMessage::SendTx(_tx, reply_port) => {
                 state.send_tx_calls.fetch_add(1, Ordering::SeqCst);
-                let result = match state.send_tx_error {
+                let error = *state.send_tx_error.lock().unwrap();
+                let result = match error {
                     Some(error) => Err(error()),
                     None => Ok(()),
                 };
@@ -199,6 +237,26 @@ async fn spawn_test_actors_with(
     ActorRef<CkbTxTracingMessage>,
     Hash256,
 ) {
+    spawn_with_controls(
+        &Controls::new(tx_status, send_tx_error),
+        tx_kind,
+        only_abort_on_input_spent,
+    )
+    .await
+}
+
+async fn spawn_with_controls(
+    controls: &Controls,
+    tx_kind: InFlightCkbTxKind,
+    only_abort_on_input_spent: bool,
+) -> (
+    ActorRef<InFlightCkbTxActorMessage>,
+    mpsc::UnboundedReceiver<FiberActorEvent>,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    ActorRef<CkbTxTracingMessage>,
+    Hash256,
+) {
     let (tracing_actor, _) = Actor::spawn(
         None,
         CkbTxTracingActor::new(),
@@ -218,7 +276,7 @@ async fn spawn_test_actors_with(
         TestChainActor,
         TestChainState {
             tracing_actor,
-            send_tx_error,
+            send_tx_error: controls.send_tx_error.clone(),
             send_tx_calls: send_tx_calls.clone(),
             report_send_tx_error_calls: report_send_tx_error_calls.clone(),
         },
@@ -238,7 +296,7 @@ async fn spawn_test_actors_with(
         InFlightCkbTxActor {
             chain_actor,
             chain_client: MockChainClient {
-                tx_status: tx_status.clone(),
+                tx_status: controls.tx_status.clone(),
             },
             network_actor: FiberActorRef::from_network(&network_actor),
             tx_hash,
@@ -435,4 +493,199 @@ async fn only_abort_on_input_spent_ignores_non_spent_rejection_and_fires_on_spen
             ..
         }
     ));
+}
+
+fn closing_kind(force: bool) -> InFlightCkbTxKind {
+    let pubkey = fiber_types::Privkey::from([7u8; 32]).pubkey();
+    InFlightCkbTxKind::Closing(pubkey, Hash256::from([2; 32]), force)
+}
+
+fn refused() -> TxStatus {
+    TxStatus::Rejected("PoolRejectedTransactionByMinFeeRate".to_string())
+}
+
+async fn poll_with_tip(
+    tracing_actor: &ActorRef<CkbTxTracingMessage>,
+    result: CkbTxTracingResult,
+    tip_block_number: u64,
+) {
+    tracing_actor
+        .send_message(CkbTxTracingMessage::report_tracing_result(
+            result,
+            tip_block_number,
+        ))
+        .expect("report poll");
+}
+
+/// One send interval, as the actor's timer gives it.
+async fn interval(actor: &ActorRef<InFlightCkbTxActorMessage>) {
+    let _ = actor.send_message(InFlightCkbTxActorMessage::Internal(InternalMessage::SendTx));
+    tokio::time::sleep(TokioDuration::from_millis(30)).await;
+}
+
+/// A closing the node refused, with the refusal reported by the tracer.
+async fn refused_closing(
+    force: bool,
+) -> (
+    Controls,
+    ActorRef<InFlightCkbTxActorMessage>,
+    mpsc::UnboundedReceiver<FiberActorEvent>,
+    Arc<AtomicUsize>,
+    ActorRef<CkbTxTracingMessage>,
+    Hash256,
+) {
+    let controls = Controls::new(TxStatus::Unknown, Some(min_fee_rate_refusal));
+    let (actor, event_rx, send_tx_calls, _report_calls, tracing_actor, tx_hash) =
+        spawn_with_controls(&controls, closing_kind(force), false).await;
+    tokio::time::sleep(TokioDuration::from_millis(100)).await;
+    assert_eq!(send_tx_calls.load(Ordering::SeqCst), 1);
+    controls.set_status(refused());
+    poll_with_tip(
+        &tracing_actor,
+        CkbTxTracingResult::new(tx_hash, refused()),
+        100,
+    )
+    .await;
+    poll_with_tip(
+        &tracing_actor,
+        CkbTxTracingResult::new(tx_hash, refused()),
+        101,
+    )
+    .await;
+    tokio::time::sleep(TokioDuration::from_millis(100)).await;
+    (
+        controls,
+        actor,
+        event_rx,
+        send_tx_calls,
+        tracing_actor,
+        tx_hash,
+    )
+}
+
+/// A closing the pool refused (a commitment pays the rate fixed at the opening, under the pool's
+/// least in a flood) is sent again once the pool takes it, and confirms. Before, the refusal was
+/// final: `ClosingTransactionFailed`, and it was never sent again.
+#[tokio::test]
+async fn a_refused_closing_is_sent_again_until_it_is_on_chain() {
+    for force in [true, false] {
+        let (controls, actor, mut event_rx, send_tx_calls, tracing_actor, tx_hash) =
+            refused_closing(force).await;
+        let event = timeout(TokioDuration::from_millis(300), event_rx.recv()).await;
+        assert!(
+            event.is_err(),
+            "a refused closing is not final (force {force}): {event:?}"
+        );
+
+        // The pool is quiet again: the next interval sends it again.
+        controls.set_send_tx_error(None);
+        interval(&actor).await;
+        assert_eq!(send_tx_calls.load(Ordering::SeqCst), 2, "force {force}");
+
+        // It is committed: the tracer says so.
+        let committed = TxStatus::Committed(5, H256::default(), 0);
+        controls.set_status(committed.clone());
+        poll_with_tip(
+            &tracing_actor,
+            CkbTxTracingResult::new(tx_hash, committed.clone()),
+            10,
+        )
+        .await;
+        poll_with_tip(
+            &tracing_actor,
+            CkbTxTracingResult::new(tx_hash, committed),
+            11,
+        )
+        .await;
+        let event = timeout(TokioDuration::from_secs(1), event_rx.recv())
+            .await
+            .expect("the closing confirms")
+            .expect("network event channel open");
+        assert!(
+            matches!(event, FiberActorEvent::ClosingTransactionConfirmed(_, _, _, f, _) if f == force),
+            "force {force}: {event:?}"
+        );
+    }
+}
+
+/// While the pool keeps refusing, it is sent again 1, 2, 4, then 8 intervals apart.
+#[tokio::test]
+async fn a_refused_closing_is_sent_again_with_backoff() {
+    let (_controls, actor, mut event_rx, send_tx_calls, ..) = refused_closing(true).await;
+    let mut sent_at = Vec::new();
+    for tick in 1..=31 {
+        let before = send_tx_calls.load(Ordering::SeqCst);
+        interval(&actor).await;
+        if send_tx_calls.load(Ordering::SeqCst) > before {
+            sent_at.push(tick);
+        }
+    }
+    assert_eq!(sent_at, vec![1, 3, 7, 15, 23, 31]);
+    assert!(event_rx.try_recv().is_err(), "no closing failure");
+}
+
+/// Asked again (the same transaction handed over), it is sent at once, not at the end of the wait.
+#[tokio::test]
+async fn a_refused_closing_asked_again_is_sent_at_once() {
+    let (_controls, actor, _event_rx, send_tx_calls, ..) = refused_closing(true).await;
+    // Sent again, then it waits one interval (a_refused_closing_is_sent_again_with_backoff).
+    interval(&actor).await;
+    assert_eq!(send_tx_calls.load(Ordering::SeqCst), 2);
+    actor
+        .send_message(InFlightCkbTxActorMessage::SendTx {
+            tx: TransactionView::new_advanced_builder().build(),
+            only_abort_on_input_spent: false,
+        })
+        .expect("actor alive");
+    tokio::time::sleep(TokioDuration::from_millis(100)).await;
+    assert_eq!(send_tx_calls.load(Ordering::SeqCst), 3);
+}
+
+/// Once another committed transaction spent its input, it can never confirm: it is not sent
+/// again and the closing is reported failed.
+#[tokio::test]
+async fn a_refused_closing_ends_once_its_input_is_spent_elsewhere() {
+    let (_controls, _actor, mut event_rx, send_tx_calls, tracing_actor, tx_hash) =
+        refused_closing(true).await;
+    poll_with_tip(
+        &tracing_actor,
+        CkbTxTracingResult::watched_input_spent(tx_hash),
+        102,
+    )
+    .await;
+    poll_with_tip(
+        &tracing_actor,
+        CkbTxTracingResult::watched_input_spent(tx_hash),
+        103,
+    )
+    .await;
+    let event = timeout(TokioDuration::from_secs(1), event_rx.recv())
+        .await
+        .expect("the closing ends")
+        .expect("network event channel open");
+    assert!(matches!(
+        event,
+        FiberActorEvent::ClosingTransactionFailed(..)
+    ));
+    assert_eq!(send_tx_calls.load(Ordering::SeqCst), 1);
+}
+
+/// A closing the node once refused is broadcast when its actor starts (after a restart, the node
+/// still says Rejected); a funding the node refused is not, as before.
+#[tokio::test]
+async fn a_closing_the_node_refused_before_is_broadcast_at_start() {
+    let (_actor, _rx, send_tx_calls, ..) =
+        spawn_test_actors_with(refused(), None, closing_kind(true), false).await;
+    tokio::time::sleep(TokioDuration::from_millis(100)).await;
+    assert_eq!(send_tx_calls.load(Ordering::SeqCst), 1);
+
+    let (_actor, _rx, send_tx_calls, ..) = spawn_test_actors_with(
+        refused(),
+        None,
+        InFlightCkbTxKind::Funding(Hash256::from([1; 32])),
+        false,
+    )
+    .await;
+    tokio::time::sleep(TokioDuration::from_millis(100)).await;
+    assert_eq!(send_tx_calls.load(Ordering::SeqCst), 0);
 }
