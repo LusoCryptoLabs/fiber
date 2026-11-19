@@ -1141,12 +1141,9 @@ impl Store {
                     .map(|(node_id, _)| node_id)
                     .collect();
                 for node_id in node_ids {
-                    let mut counts = self.watchtower_quota_counts.lock();
                     let lock = self.watchtower_write_lock(&node_id);
                     let _guard = lock.lock();
-                    let removed =
-                        self.cleanup_unused_watch_preimages_locked(&node_id, target, || {});
-                    counts.dec_preimages(&node_id, removed);
+                    self.cleanup_unused_watch_preimages_locked(&node_id, target, || {}, None);
                 }
             }
         }
@@ -1158,18 +1155,21 @@ impl Store {
         target: WatchtowerPreimageCleanupTarget<'_>,
         before_commit: impl FnOnce(),
     ) {
-        let mut counts = self.watchtower_quota_counts.lock();
         let lock = self.watchtower_write_lock(node_id);
         let _guard = lock.lock();
-        let removed = self.cleanup_unused_watch_preimages_locked(node_id, target, before_commit);
-        counts.dec_preimages(node_id, removed);
+        self.cleanup_unused_watch_preimages_locked(node_id, target, before_commit, None);
     }
 
+    /// Deletes this node's unused preimages. The caller holds the node's write
+    /// lock. The global quota counts are locked only around the commit (or
+    /// passed in by a caller that already holds them), so one node's GC scan
+    /// never blocks another node's writer. Lock order: node lock, then counts.
     fn cleanup_unused_watch_preimages_locked(
         &self,
         node_id: &NodeId,
         target: WatchtowerPreimageCleanupTarget<'_>,
         before_commit: impl FnOnce(),
+        counts: Option<&mut WatchtowerQuotaCounts>,
     ) -> usize {
         let preimages = match target {
             WatchtowerPreimageCleanupTarget::Exact(payment_hash) => {
@@ -1209,7 +1209,19 @@ impl Store {
         }
         if removed > 0 {
             before_commit();
-            batch.commit();
+            // Commit and count under the counts lock, so a lazy count
+            // initialization never sees this delete and then counts it again.
+            match counts {
+                Some(counts) => {
+                    batch.commit();
+                    counts.dec_preimages(node_id, removed);
+                }
+                None => {
+                    let mut counts = self.watchtower_quota_counts.lock();
+                    batch.commit();
+                    counts.dec_preimages(node_id, removed);
+                }
+            }
         }
         removed
     }
@@ -2273,9 +2285,9 @@ impl Store {
         payout_lock_script: Option<Script>,
         quotas: Option<&crate::lsp_config::WatchtowerQuotas>,
     ) -> Result<(), String> {
-        let mut counts = self.watchtower_quota_counts.lock();
         let lock = self.watchtower_write_lock(&node_id);
         let _guard = lock.lock();
+        let mut counts = self.watchtower_quota_counts.lock();
         let key = [
             &[WATCHTOWER_CHANNEL_PREFIX],
             node_id.as_ref(),
@@ -2353,9 +2365,9 @@ impl Store {
         preimage: Hash256,
         quotas: Option<&crate::lsp_config::WatchtowerQuotas>,
     ) -> Result<(), String> {
-        let mut counts = self.watchtower_quota_counts.lock();
         let lock = self.watchtower_write_lock(&node_id);
         let _guard = lock.lock();
+        let mut counts = self.watchtower_quota_counts.lock();
         let already_exists = self
             .get(Self::watchtower_preimage_key(&node_id, &payment_hash))
             .is_some();
@@ -2480,9 +2492,9 @@ impl WatchtowerStore for Store {
             channel_id.as_ref(),
         ]
         .concat();
-        let mut counts = self.watchtower_quota_counts.lock();
         let lock = self.watchtower_write_lock(&node_id);
         let _guard = lock.lock();
+        let mut counts = self.watchtower_quota_counts.lock();
         let superseded = self.get_superseded_remote_settlements(&node_id, &channel_id);
         let existing = self.get(key.clone());
         let existed = existing.is_some();
@@ -2510,12 +2522,12 @@ impl WatchtowerStore for Store {
             ]
             .concat(),
         );
-        let removed_preimages = self.cleanup_unused_watch_preimages_locked(
+        self.cleanup_unused_watch_preimages_locked(
             &node_id,
             WatchtowerPreimageCleanupTarget::ExactSet(&payment_hashes),
             || {},
+            Some(&mut counts),
         );
-        counts.dec_preimages(&node_id, removed_preimages);
         true
     }
 
@@ -3483,5 +3495,76 @@ mod watchtower_preimage_gc_tests {
             Some(writer_preimage),
             "another node's preimage write must complete independently"
         );
+    }
+
+    #[test]
+    fn preimage_gc_keeps_quota_counts_exact_with_a_concurrent_writer() {
+        use crate::lsp_config::WatchtowerQuotas;
+
+        let path = tempdir().expect("temp directory");
+        let store = open_store(path.path()).expect("open store");
+        let quotas = WatchtowerQuotas {
+            max_channels_per_node: 1,
+            max_channels_total: 1,
+            max_preimages_per_node: 1,
+            max_preimages_total: 2,
+        };
+        let node_a = NodeId::from_bytes(vec![1]);
+        let node_b = NodeId::from_bytes(vec![2]);
+        let node_c = NodeId::from_bytes(vec![3]);
+        let preimage = Hash256::from([9; 32]);
+        let hash_a1 = Hash256::from([10; 32]);
+        // Unchecked insert: the counts stay uninitialized until the writer below.
+        store.insert_watch_preimage(node_a.clone(), hash_a1, preimage);
+
+        let writer_store = store.clone();
+        let writer_quotas = quotas.clone();
+        let writer_node = node_b.clone();
+        let before_insert = Arc::new(Barrier::new(2));
+        let writer_before_insert = Arc::clone(&before_insert);
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            writer_before_insert.wait();
+            // Initializes the counts while node A's GC has decided but not committed.
+            let result = writer_store.insert_watch_preimage_checked(
+                writer_node,
+                Hash256::from([11; 32]),
+                preimage,
+                &writer_quotas,
+            );
+            finished_tx.send(result).expect("signal insert finish");
+        });
+
+        store.cleanup_unused_watch_preimages_with_hook(
+            &node_a,
+            WatchtowerPreimageCleanupTarget::Exact(&hash_a1),
+            || {
+                before_insert.wait();
+                finished_rx
+                    .recv_timeout(Duration::from_secs(1))
+                    .expect("writer finishes during the GC")
+                    .expect("node B is under quota");
+            },
+        );
+        writer.join().expect("writer thread");
+        assert_eq!(store.get_watch_preimage(&node_a, &hash_a1), None);
+
+        // Exact counts now: A 0, B 1, total 1.
+        store
+            .insert_watch_preimage_checked(
+                node_a.clone(),
+                Hash256::from([12; 32]),
+                preimage,
+                &quotas,
+            )
+            .expect("A's quota was freed by the GC");
+        let err = store
+            .insert_watch_preimage_checked(node_a, Hash256::from([13; 32]), preimage, &quotas)
+            .unwrap_err();
+        assert!(err.contains("preimage quota exceeded for node"), "{err}");
+        let err = store
+            .insert_watch_preimage_checked(node_c, Hash256::from([14; 32]), preimage, &quotas)
+            .unwrap_err();
+        assert!(err.contains("global watchtower preimage quota"), "{err}");
     }
 }
