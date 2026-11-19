@@ -1031,28 +1031,46 @@ mod tests {
         assert!(matches!(outcome, ProcessOutcome::ReadyToSubmit(_)));
     }
 
+    /// An incoming TLC for a hash this wallet never invoiced is signed taken in cancelled
+    /// (commitment.rs): refusing it would stop the channel until a force close, and with no
+    /// authorization its preimage is never released.
     #[tokio::test]
-    async fn auto_denies_an_unissued_inbound_commitment() {
-        let (mut session, channel_id, status, _) = bound_session_with_inbound().await;
+    async fn auto_takes_an_unissued_inbound_commitment_in_cancelled() {
+        let (mut session, channel_id, status, hash) = bound_session_with_inbound().await;
         session.registry_mut().note_signed_balance(10);
-        let error = session
+        let outcome = session
             .handle_channel_status(channel_id, status, 0)
             .await
-            .unwrap_err();
-        assert!(error.to_string().contains("no local payment authorization"));
+            .expect("handle");
+        assert!(matches!(outcome, ProcessOutcome::ReadyToSubmit(_)));
+        assert!(session
+            .channel_signer(channel_id)
+            .await
+            .unwrap()
+            .authorize_fulfillment(hash, [9; 32].into())
+            .await
+            .is_err());
     }
 
+    /// A hash-only registry entry authorizes no receipt: the TLC is taken in cancelled, and its
+    /// preimage is never released.
     #[tokio::test]
     async fn hash_only_registry_cannot_authorize_an_unverified_receipt() {
         let (mut session, channel_id, status, hash) = bound_session_with_inbound().await;
         session.registry_mut().record_issued_invoice(hash);
         session.registry_mut().note_signed_balance(0);
-        assert!(session
+        let outcome = session
             .handle_channel_status(channel_id, status, 0)
             .await
-            .unwrap_err()
-            .to_string()
-            .contains("no local payment authorization"));
+            .expect("handle");
+        assert!(matches!(outcome, ProcessOutcome::ReadyToSubmit(_)));
+        assert!(session
+            .channel_signer(channel_id)
+            .await
+            .unwrap()
+            .authorize_fulfillment(hash, [9; 32].into())
+            .await
+            .is_err());
     }
 
     #[tokio::test]

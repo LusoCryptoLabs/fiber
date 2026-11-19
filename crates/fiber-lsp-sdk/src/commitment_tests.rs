@@ -462,7 +462,23 @@ async fn rejects_forged_tlc_keys_derivation_amount_expiry_hash_and_direction() {
         .authorize_invoice(f.terms(true), [9; 32].into())
         .await
         .unwrap();
-    for attack in 0..8 {
+    // 3 and 5, an incoming amount or hash algorithm other than the invoice's, and 7, an incoming
+    // hash with no invoice, are taken in cancelled rather than refused (7 checked here):
+    // incoming_tlc_outside_its_invoice_is_taken_cancelled.
+    for attack in [0, 1, 2, 4, 6, 7] {
+        if attack == 7 {
+            let mut data = f.incoming(true);
+            data.tlcs[0].payment_hash = [8; 32].into();
+            let (content, context) = f.request(true, 1, data).await;
+            assert!(
+                f.signer
+                    .prepare_commitment(content, context, 100)
+                    .await
+                    .is_ok(),
+                "an incoming hash with no invoice is taken in cancelled"
+            );
+            continue;
+        }
         let mut data = f.incoming(true);
         match attack {
             0 => data.tlcs[0].local_key_pubkey = Some(f.remote.tlc_base_key.pubkey()),
@@ -723,15 +739,15 @@ async fn rejects_expired_confirmation_and_invoice_without_preimage_possession() 
         .prepare_commitment(content, context, 100)
         .await
         .unwrap();
+    // Signed after its invoice expired: the TLC is taken in cancelled, so the channel moves on,
+    // the payment can never be fulfilled, and the TLC can go back to the LSP.
+    f.signer.sign_commitment(prepared, 10_000).await.unwrap();
     assert!(f
         .signer
-        .sign_commitment(prepared, 10_000)
+        .authorize_fulfillment(f.terms(true).payment_hash, [9; 32].into())
         .await
-        .unwrap_err()
-        .to_string()
-        .contains("expired"));
-    // A rejected approval did not consume the commitment version or mutate balances.
-    f.sign(true, 1, f.incoming(true)).await;
+        .is_err());
+    f.sign(true, 2, f.opening()).await;
 }
 
 #[tokio::test]
@@ -757,6 +773,182 @@ async fn validates_cross_lane_tlc_identity_and_does_not_reapply_invoice_expiry()
         .unwrap();
     assert!(!prepared.commitment_review().unwrap().has_outbound_changes);
     f.signer.sign_commitment(prepared, 11_000).await.unwrap();
+}
+
+async fn sign_at(f: &Fixture, for_remote: bool, version: u64, data: SettlementData, now: u64) {
+    let (content, context) = f.request(for_remote, version, data).await;
+    let prepared = f
+        .signer
+        .prepare_commitment(content, context, now)
+        .await
+        .unwrap();
+    f.signer.sign_commitment(prepared, now).await.unwrap();
+}
+
+#[tokio::test]
+async fn incoming_tlc_outside_its_invoice_is_taken_cancelled() {
+    for case in 0..4 {
+        let f = Fixture::new(false).await;
+        let hash = f.terms(true).payment_hash;
+        f.sign(false, 0, f.opening()).await;
+        f.sign(true, 0, f.opening()).await;
+        f.signer
+            .authorize_invoice(f.terms(true), [9; 32].into())
+            .await
+            .unwrap();
+        let mut now = 100;
+        let mismatched = |for_remote: bool| {
+            let mut data = f.incoming(for_remote);
+            match case {
+                0 => {
+                    data.tlcs[0].payment_amount = 51;
+                    data.remote_amount = 549;
+                }
+                1 => data.tlcs[0].hash_algorithm = HashAlgorithm::Sha256,
+                // Past the latest expiry the invoice takes.
+                2 => data.tlcs[0].expiry = 200_000,
+                _ => {}
+            }
+            data
+        };
+        // Case 3: the invoice itself has expired when the TLC arrives.
+        if case == 3 {
+            now = 10_000;
+        }
+        // The channel takes it in both lanes instead of stopping.
+        sign_at(&f, true, 1, mismatched(true), now).await;
+        sign_at(&f, false, 1, mismatched(false), now).await;
+        // Its preimage is never released, though the local commitment protects it.
+        let error = f
+            .signer
+            .authorize_preimage_release(hash, [9; 32].into(), now, &TestChain::funding(&f))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("incorrect preimage release"),
+            "case {case}: {error}"
+        );
+        // It can only go back to the LSP, and the channel moves on.
+        let (content, context) = f
+            .request(
+                true,
+                2,
+                SettlementData {
+                    local_amount: 400 + mismatched(true).tlcs[0].payment_amount,
+                    remote_amount: mismatched(true).remote_amount,
+                    tlcs: vec![],
+                },
+            )
+            .await;
+        f.assert_rejected(content, context, "balances do not match")
+            .await;
+        sign_at(&f, true, 2, f.opening(), now).await;
+        sign_at(&f, false, 2, f.opening(), now).await;
+    }
+}
+
+#[tokio::test]
+async fn incoming_tlc_with_no_invoice_is_taken_cancelled() {
+    let f = Fixture::new(false).await;
+    f.sign(false, 0, f.opening()).await;
+    f.sign(true, 0, f.opening()).await;
+    // No invoice was ever authorized for this hash.
+    let hash = f.terms(true).payment_hash;
+    for for_remote in [true, false] {
+        f.sign(for_remote, 1, f.incoming(for_remote)).await;
+    }
+    let error = f
+        .signer
+        .authorize_preimage_release(hash, [9; 32].into(), 100, &TestChain::funding(&f))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("unknown invoice"), "{error}");
+    // Never paid to us, only failed back.
+    let paid_to_us = SettlementData {
+        local_amount: 450,
+        remote_amount: 550,
+        tlcs: vec![],
+    };
+    let (content, context) = f.request(true, 2, paid_to_us).await;
+    f.assert_rejected(content, context, "balances do not match")
+        .await;
+    for for_remote in [true, false] {
+        f.sign(for_remote, 2, f.opening()).await;
+    }
+    // Failed back and retired, the same hash cannot come again.
+    let (content, context) = f.request(true, 3, f.incoming(true)).await;
+    f.assert_rejected(content, context, "replay").await;
+}
+
+#[tokio::test]
+async fn outgoing_tlc_outside_its_authorization_is_still_refused() {
+    for case in 0..2 {
+        let f = Fixture::new(false).await;
+        f.sign(true, 0, f.opening()).await;
+        f.signer.authorize_payment(f.terms(false)).await.unwrap();
+        let mut tlc = f.tlc(false, true);
+        let mut data = SettlementData {
+            local_amount: 350,
+            remote_amount: 600,
+            tlcs: vec![],
+        };
+        let reason = if case == 0 {
+            tlc.expiry = 200_000;
+            "outside authorized expiry bounds"
+        } else {
+            tlc.payment_amount = 51;
+            data.local_amount = 349;
+            "direction, amount or hash algorithm"
+        };
+        data.tlcs.push(tlc);
+        let (content, context) = f.request(true, 1, data).await;
+        f.assert_rejected(content, context, reason).await;
+    }
+}
+
+/// Control for the incoming case: an outgoing TLC with no authorization is still refused.
+#[tokio::test]
+async fn an_outgoing_tlc_with_no_authorization_is_refused() {
+    let f = Fixture::new(false).await;
+    f.sign(true, 0, f.opening()).await;
+    let outgoing = SettlementData {
+        local_amount: 350,
+        remote_amount: 600,
+        tlcs: vec![f.tlc(false, true)],
+    };
+    let (content, context) = f.request(true, 1, outgoing).await;
+    f.assert_rejected(content, context, "no local payment authorization")
+        .await;
+}
+
+#[tokio::test]
+async fn incoming_tlc_never_released_may_be_failed_back_but_not_paid() {
+    for for_remote in [false, true] {
+        let f = Fixture::new(false).await;
+        f.sign(for_remote, 0, f.opening()).await;
+        f.signer
+            .authorize_invoice(f.terms(true), [9; 32].into())
+            .await
+            .unwrap();
+        f.sign(for_remote, 1, f.incoming(for_remote)).await;
+        let paid = SettlementData {
+            local_amount: 450,
+            remote_amount: 550,
+            tlcs: vec![],
+        };
+        let (content, context) = f.request(for_remote, 2, paid).await;
+        f.assert_rejected(content, context, "locally authorized resolution")
+            .await;
+        // No preimage left this signer, so failing it back needs no approval.
+        f.sign(for_remote, 2, f.opening()).await;
+        // From then on it is cancelled: it can never be fulfilled.
+        let error = f
+            .signer
+            .authorize_fulfillment(f.terms(true).payment_hash, [9; 32].into())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("cannot change"), "{error}");
+    }
 }
 
 #[tokio::test]

@@ -451,6 +451,10 @@ impl CommitmentState {
         let mut local = previous_local;
         let mut remote = previous.map_or(self.parameters.remote_amount, |p| p.remote_amount);
         let mut outbound = tlcs.iter().any(|t| !t.inbound);
+        // Incoming TLCs taken in cancelled, and incoming TLCs failed back that were never
+        // resolved: both become cancelled if this commitment is valid.
+        let mut cancels = Vec::new();
+        let mut implied = Vec::new();
         for tlc in &tlcs {
             let existing = old_tlcs
                 .iter()
@@ -480,36 +484,63 @@ impl CommitmentState {
                     return Err(invalid("TLC differs between commitment lanes"));
                 }
             }
-            let payment = self
+            let Some(payment) = self
                 .payments
                 .iter()
                 .find(|p| p.terms.payment_hash == tlc.hash)
-                .ok_or_else(|| invalid("TLC has no local payment authorization"))?;
+            else {
+                if tlc.inbound {
+                    // An incoming TLC with no authorization (a hash this wallet never invoiced)
+                    // is taken in cancelled: it cannot spend this signer's funds, it can only be
+                    // failed back (below), and with no authorization its preimage is never
+                    // released. Refusing it would stop the channel until a force close.
+                    remote = sub(remote, tlc.amount)?;
+                    continue;
+                }
+                return Err(invalid("TLC has no local payment authorization"));
+            };
             let terms = &payment.terms;
-            if terms.inbound != tlc.inbound
-                || terms.amount != tlc.amount
-                || terms.hash_algorithm != tlc.algorithm
-            {
+            if terms.inbound != tlc.inbound {
                 return Err(invalid(
                     "TLC does not match authorized direction, amount or hash algorithm",
                 ));
             }
-            if other.is_none()
-                && (payment.resolution != Resolution::Pending
-                    || now_ms >= terms.expires_at_ms
-                    || (tlc.expiry / 1000) * 1000
-                        < now_ms
+            let matches_terms = terms.hash_algorithm == tlc.algorithm && terms.amount == tlc.amount;
+            let within_limits = other.is_some()
+                || (now_ms < terms.expires_at_ms
+                    && (tlc.expiry / 1000) * 1000
+                        >= now_ms
                             .checked_add(terms.min_tlc_expiry_delta_ms)
                             .ok_or_else(|| invalid("expiry overflow"))?
-                    || tlc.expiry > terms.max_tlc_expiry_ms)
-            {
-                return Err(invalid(
-                    "new TLC is resolved, expired or outside authorized expiry bounds",
-                ));
-            }
+                    && tlc.expiry <= terms.max_tlc_expiry_ms);
             if tlc.inbound {
+                // An incoming TLC outside its invoice is taken in cancelled rather than refused,
+                // for the same reason: its preimage is never released (release_preimage refuses
+                // a cancelled payment) and it can only be failed back.
+                match payment.resolution {
+                    Resolution::Fulfill if other.is_none() => {
+                        return Err(invalid(
+                            "new TLC is resolved, expired or outside authorized expiry bounds",
+                        ))
+                    }
+                    Resolution::Pending if !(matches_terms && within_limits) => {
+                        cancels.push(tlc.hash)
+                    }
+                    _ => {}
+                }
                 remote = sub(remote, tlc.amount)?;
             } else {
+                if !matches_terms {
+                    return Err(invalid(
+                        "TLC does not match authorized direction, amount or hash algorithm",
+                    ));
+                }
+                if other.is_none() && (payment.resolution != Resolution::Pending || !within_limits)
+                {
+                    return Err(invalid(
+                        "new TLC is resolved, expired or outside authorized expiry bounds",
+                    ));
+                }
                 local = sub(local, tlc.amount)?;
             }
         }
@@ -520,12 +551,29 @@ impl CommitmentState {
             {
                 continue;
             }
-            let payment = self
+            let Some(payment) = self
                 .payments
                 .iter()
                 .find(|p| p.terms.payment_hash == old.hash)
-                .ok_or_else(|| invalid("removed TLC has no authorization"))?;
+            else {
+                if !old.inbound {
+                    return Err(invalid("removed TLC has no authorization"));
+                }
+                // Taken in with no authorization: it can only have been failed back.
+                remote = sum(remote, old.amount)?;
+                retired.push(old.clone());
+                continue;
+            };
             let pay_local = match payment.resolution {
+                // Its preimage was never released (release_preimage resolves first), so the LSP
+                // cannot hold it: failing an incoming TLC back costs this signer nothing, and
+                // refusing would stop the channel. Paying it here still needs a release.
+                Resolution::Pending
+                    if old.inbound && !self.lifecycle.released.contains(&old.hash) =>
+                {
+                    implied.push(old.hash);
+                    false
+                }
                 Resolution::Pending => {
                     return Err(invalid(
                         "TLC removed without a locally authorized resolution",
@@ -543,7 +591,21 @@ impl CommitmentState {
             retired.push(old.clone());
         }
         if local != snapshot.data.local_amount || remote != snapshot.data.remote_amount {
+            if !implied.is_empty() {
+                return Err(invalid(
+                    "TLC removed without a locally authorized resolution",
+                ));
+            }
             return Err(invalid("balances do not match authorized TLC transitions"));
+        }
+        for hash in cancels.iter().chain(&implied) {
+            if let Some(payment) = self
+                .payments
+                .iter_mut()
+                .find(|p| p.terms.payment_hash == *hash && p.resolution == Resolution::Pending)
+            {
+                payment.resolution = Resolution::Cancel;
+            }
         }
         self.lanes[index] = Some(Lane {
             version,
