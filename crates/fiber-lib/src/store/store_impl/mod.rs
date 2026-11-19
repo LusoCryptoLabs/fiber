@@ -3518,7 +3518,7 @@ mod watchtower_preimage_gc_tests {
         store.insert_watch_preimage(node_a.clone(), hash_a1, preimage);
 
         let writer_store = store.clone();
-        let writer_quotas = quotas.clone();
+        let writer_quotas = quotas;
         let writer_node = node_b.clone();
         let before_insert = Arc::new(Barrier::new(2));
         let writer_before_insert = Arc::clone(&before_insert);
