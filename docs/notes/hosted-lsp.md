@@ -119,7 +119,8 @@ not a request to fail or buffer the payment.
 3. The delivery manager keeps the delivery `Deferred` while the tenant is cold
    or its U-T private channel is offline. It does not hydrate a cold tenant only
    to wait; the signer/control plane explicitly activates the tenant and
-   reconnects its private channel.
+   reconnects its private channel. A channel ready that Public T reports for a
+   tenant evicted and not started since is late and leaves the channel offline.
 4. Once the private channel is online, Public T creates the normal downstream
    payment session and sends the TLC to U through the existing trampoline
    forwarding path. Channel protocol messages cross an in-process actor route,

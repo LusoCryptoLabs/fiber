@@ -151,6 +151,12 @@ pub struct LspServiceState {
     #[cfg(feature = "watchtower")]
     signing_events: crate::signing::SigningEvents,
     pub ready_tenants: HashMap<TenantId, HashSet<Hash256>>,
+    /// Tenants whose page left while a delivery to them was unfinished, so they could not be
+    /// evicted yet. No new delivery is dispatched to them until their page is back
+    /// (EnsureTenant) or they are evicted: a payment arriving meanwhile would otherwise go to
+    /// a signer that is away, instead of waiting for it. In memory only: after a restart no
+    /// tenant runtime runs until its page asks again.
+    pub leaving_tenants: HashSet<TenantId>,
     // Deduplicates in-flight/settling reconciliation timers so periodic ticks
     // never amplify per-delivery retry loops.
     reconciling_deliveries: HashSet<LspPaymentDeliveryKey>,
@@ -411,6 +417,7 @@ impl Actor for LspService {
             #[cfg(feature = "watchtower")]
             signing_events: args.signing_events,
             ready_tenants: HashMap::new(),
+            leaving_tenants: HashSet::new(),
             reconciling_deliveries: HashSet::new(),
         })
     }
@@ -499,6 +506,7 @@ impl Actor for LspService {
                 let _ = reply.send(result);
             }
             LspServiceMessage::EnsureTenant(tenant_id, reply) => {
+                state.leaving_tenants.remove(&tenant_id);
                 let result = match state.registry.get(&tenant_id) {
                     Ok(Some(record)) => state
                         .supervisor
@@ -512,6 +520,7 @@ impl Actor for LspService {
             }
             LspServiceMessage::EvictTenant(tenant_id, reply) => {
                 let result = if state.delivery_manager.has_pending_for_tenant(&tenant_id)? {
+                    state.leaving_tenants.insert(tenant_id.clone());
                     Err(format!(
                         "tenant {tenant_id} has unfinished hosted payment deliveries"
                     ))
@@ -519,6 +528,7 @@ impl Actor for LspService {
                     match state.supervisor.evict(&tenant_id).await {
                         Ok(_) => {
                             state.ready_tenants.remove(&tenant_id);
+                            state.leaving_tenants.remove(&tenant_id);
                             state.get_tenant_status(&tenant_id)
                         }
                         Err(error) => Err(format!("cannot evict tenant {tenant_id}: {error}")),
@@ -674,11 +684,6 @@ impl Actor for LspService {
                                 return Ok(());
                             }
                         };
-                    state
-                        .ready_tenants
-                        .entry(tenant.tenant_id.clone())
-                        .or_default()
-                        .insert(channel_id);
                     #[cfg(feature = "watchtower")]
                     if let Err(error) = super::watch::ensure_hosted_watch_channel(
                         &state.signing_events,
@@ -693,6 +698,23 @@ impl Actor for LspService {
                             "Failed to ensure hosted watchtower row"
                         );
                     }
+                    // An evicted tenant's runtime is stopped, so a ready for it is late: Public T
+                    // finished a reestablish after the tenant was evicted. Marked ready, the
+                    // tenant's next payment would start its runtime and go in flight instead of
+                    // waiting for its page.
+                    if state.supervisor.is_evicted(&tenant.tenant_id) {
+                        tracing::debug!(
+                            tenant_id = %tenant.tenant_id,
+                            %channel_id,
+                            "Ignoring a channel ready for an evicted hosted tenant"
+                        );
+                        return Ok(());
+                    }
+                    state
+                        .ready_tenants
+                        .entry(tenant.tenant_id.clone())
+                        .or_default()
+                        .insert(channel_id);
                     for delivery in state.delivery_manager.list_pending()? {
                         if delivery.tenant_id == tenant.tenant_id
                             && (delivery.private_channel_id == channel_id
@@ -1011,6 +1033,10 @@ impl LspService {
             let _ = myself.send_message(LspServiceMessage::ExpireDelivery(key));
             return Ok(());
         };
+        if state.leaving_tenants.contains(&tenant.tenant_id) {
+            LspServiceState::schedule_delivery_retry(&myself, key, delivery.buffer_deadline);
+            return Ok(());
+        }
         let ready = state.ready_tenants.get(&tenant.tenant_id);
         let channel_ready = if delivery.can_reselect_channel() {
             let channels = state.tenant_delivery_channels(&tenant.tenant_id)?;

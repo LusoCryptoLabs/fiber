@@ -3076,6 +3076,228 @@ async fn tenant_with_pending_delivery_cannot_be_evicted() {
 }
 
 #[tokio::test]
+async fn tenant_leaving_with_pending_delivery_gets_no_new_dispatch() {
+    let root = tempdir().expect("temporary directory");
+    let config = lsp_config(root.path().join("lsp"));
+    let store = open_lsp_store(&config);
+    let manager = LspPaymentDeliveryManager::new(store.clone());
+    let factory = Arc::new(FakeRuntimeFactory::new(Arc::new(AtomicUsize::new(0))));
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let tenant_key = Privkey::from(&[1; 32]);
+    let service = start_test_lsp_service(
+        store,
+        config,
+        factory,
+        Privkey::from(&[9; 32]),
+        dispatches.clone(),
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .await;
+    let lsp_key = Privkey::from(&[9; 32]);
+    let tenant_id =
+        register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
+    let first = Hash256::from([23; 32]);
+    let second = Hash256::from([24; 32]);
+    register_test_invoice(&service, tenant_id.clone(), &tenant_key, first).await;
+    register_test_invoice(&service, tenant_id.clone(), &tenant_key, second).await;
+    let private_channel_id = Hash256::from([30; 32]);
+    service
+        .send_message(LspServiceMessage::TenantChannelOnline(
+            tenant_key.pubkey(),
+            private_channel_id,
+        ))
+        .unwrap();
+    let tenant = HostedTenantRecord {
+        tenant_id: tenant_id.clone(),
+        root_signer_pubkey: None,
+        tenant_pubkey: tenant_key.pubkey(),
+        created_at: 42,
+    };
+    let accept = |payment_hash| {
+        let service = service.clone();
+        let request =
+            hosted_forwarding_request(&tenant, payment_hash, crate::now_timestamp_as_millis_u64());
+        async move {
+            ractor::call!(service, |reply| {
+                LspServiceMessage::AcceptTrampolineDelivery(request, reply)
+            })
+            .unwrap()
+            .unwrap();
+        }
+    };
+
+    // A payment is on its way to the tenant while its page is here.
+    accept(first).await;
+    wait_for_delivery_status(&manager, first, LspPaymentDeliveryStatus::InFlight).await;
+    assert_eq!(dispatches.load(Ordering::Relaxed), 1);
+
+    // Its page leaves: the eviction waits for that delivery to end.
+    assert_eq!(
+        ractor::call!(service, |reply| LspServiceMessage::EvictTenant(
+            tenant_id.clone(),
+            reply,
+        ))
+        .unwrap()
+        .unwrap_err(),
+        format!("tenant {tenant_id} has unfinished hosted payment deliveries")
+    );
+
+    // A payment arriving meanwhile waits for the tenant, as it would once evicted, instead of
+    // going to a signer that is away.
+    accept(second).await;
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert_eq!(dispatches.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        manager
+            .get_by_payment_hash(&second)
+            .unwrap()
+            .unwrap()
+            .status,
+        LspPaymentDeliveryStatus::Deferred
+    );
+
+    // The page is back: the waiting payment goes.
+    ractor::call!(service, |reply| LspServiceMessage::EnsureTenant(
+        tenant_id.clone(),
+        reply,
+    ))
+    .unwrap()
+    .unwrap();
+    wait_for_delivery_status(&manager, second, LspPaymentDeliveryStatus::InFlight).await;
+    assert_eq!(dispatches.load(Ordering::Relaxed), 2);
+}
+
+async fn ensure_test_tenant(service: &ActorRef<LspServiceMessage>, tenant_id: &TenantId) {
+    ractor::call!(service, |reply| LspServiceMessage::EnsureTenant(
+        tenant_id.clone(),
+        reply,
+    ))
+    .unwrap()
+    .unwrap();
+}
+
+async fn evict_test_tenant(
+    service: &ActorRef<LspServiceMessage>,
+    tenant_id: &TenantId,
+) -> crate::lsp::HostedTenantStatus {
+    ractor::call!(service, |reply| LspServiceMessage::EvictTenant(
+        tenant_id.clone(),
+        reply,
+    ))
+    .unwrap()
+    .unwrap()
+}
+
+async fn report_test_channel_online(
+    service: &ActorRef<LspServiceMessage>,
+    tenant_pubkey: crate::fiber_types::Pubkey,
+    channel_id: Hash256,
+) {
+    service
+        .send_message(LspServiceMessage::TenantChannelOnline(
+            tenant_pubkey,
+            channel_id,
+        ))
+        .unwrap();
+    ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
+}
+
+#[tokio::test]
+async fn a_late_channel_online_keeps_an_evicted_tenant_cold() {
+    let root = tempdir().expect("temporary directory");
+    let config = lsp_config(root.path().join("lsp"));
+    let store = open_lsp_store(&config);
+    let manager = LspPaymentDeliveryManager::new(store.clone());
+    let starts = Arc::new(AtomicUsize::new(0));
+    let factory = Arc::new(FakeRuntimeFactory::new(starts.clone()));
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let tenant_key = Privkey::from(&[1; 32]);
+    let lsp_key = Privkey::from(&[9; 32]);
+    let service = start_test_lsp_service(
+        store,
+        config,
+        factory,
+        lsp_key.clone(),
+        dispatches.clone(),
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .await;
+    let tenant_id =
+        register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
+    let payment_hash = Hash256::from([25; 32]);
+    register_test_invoice(&service, tenant_id.clone(), &tenant_key, payment_hash).await;
+    let private_channel_id = Hash256::from([35; 32]);
+    let tenant = HostedTenantRecord {
+        tenant_id: tenant_id.clone(),
+        root_signer_pubkey: None,
+        tenant_pubkey: tenant_key.pubkey(),
+        created_at: 42,
+    };
+
+    // The page is here: its runtime runs and Public T has its channel online.
+    ensure_test_tenant(&service, &tenant_id).await;
+    report_test_channel_online(&service, tenant.tenant_pubkey, private_channel_id).await;
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
+
+    // The page says bye and the tenant is evicted, a call that
+    // started before the bye wakes it, and the gateway evicts it again.
+    evict_test_tenant(&service, &tenant_id).await;
+    let _woken = ractor::call!(service, |reply| LspServiceMessage::GetTenantRpcContext(
+        tenant_id.clone(),
+        reply,
+    ))
+    .unwrap();
+    assert_eq!(starts.load(Ordering::Relaxed), 2);
+    let evicted = evict_test_tenant(&service, &tenant_id).await;
+    assert_eq!(
+        evicted.runtime_status,
+        crate::lsp::TenantRuntimeStatus::Cold
+    );
+
+    // Public T reports the channel ready only after that, from the reestablish the wake began.
+    report_test_channel_online(&service, tenant.tenant_pubkey, private_channel_id).await;
+
+    // A payment for the tenant waits for its page instead of starting its runtime.
+    assert_eq!(
+        ractor::call!(service, |reply| {
+            LspServiceMessage::AcceptTrampolineDelivery(
+                hosted_forwarding_request(
+                    &tenant,
+                    payment_hash,
+                    crate::now_timestamp_as_millis_u64(),
+                ),
+                reply,
+            )
+        })
+        .unwrap()
+        .unwrap(),
+        DeliveryDecision::Buffered
+    );
+    // Past one retry of the deferred delivery.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
+    let delivery = manager.get_by_payment_hash(&payment_hash).unwrap().unwrap();
+    assert_eq!(
+        starts.load(Ordering::Relaxed),
+        2,
+        "a payment started the evicted tenant's runtime (delivery {:?}, attempts {})",
+        delivery.status,
+        delivery.attempt_count
+    );
+    assert_eq!(delivery.status, LspPaymentDeliveryStatus::Deferred);
+    assert_eq!(delivery.attempt_count, 0);
+    assert_eq!(dispatches.load(Ordering::Relaxed), 0);
+
+    // The page is back: the runtime starts, its channel comes online, and the payment goes.
+    ensure_test_tenant(&service, &tenant_id).await;
+    assert_eq!(starts.load(Ordering::Relaxed), 3);
+    report_test_channel_online(&service, tenant.tenant_pubkey, private_channel_id).await;
+    wait_for_delivery_status(&manager, payment_hash, LspPaymentDeliveryStatus::InFlight).await;
+    assert_eq!(dispatches.load(Ordering::Relaxed), 1);
+    assert_eq!(starts.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
 async fn transient_dispatch_failure_returns_to_deferred_and_retries() {
     let root = tempdir().expect("temporary directory");
     let config = lsp_config(root.path().join("lsp"));

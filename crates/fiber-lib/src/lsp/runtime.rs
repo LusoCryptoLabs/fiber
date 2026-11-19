@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use ckb_types::packed::Script;
@@ -307,6 +310,8 @@ pub struct TenantSupervisor {
     factory: Arc<dyn TenantRuntimeFactory>,
     max_active_tenants: usize,
     runtimes: HashMap<TenantId, HostedTenantRuntime>,
+    /// Tenants evicted and not started since.
+    evicted: HashSet<TenantId>,
 }
 
 impl TenantSupervisor {
@@ -315,6 +320,7 @@ impl TenantSupervisor {
             factory,
             max_active_tenants,
             runtimes: HashMap::new(),
+            evicted: HashSet::new(),
         }
     }
 
@@ -339,16 +345,19 @@ impl TenantSupervisor {
         }
         let runtime = self.factory.start(record).await?;
         self.runtimes.insert(record.tenant_id.clone(), runtime);
+        self.evicted.remove(&record.tenant_id);
         Ok(())
     }
 
     pub async fn evict(&mut self, tenant_id: &TenantId) -> Result<bool, String> {
         let Some(runtime) = self.runtimes.get(tenant_id) else {
+            self.evicted.insert(tenant_id.clone());
             return Ok(false);
         };
         if runtime.is_running() {
             runtime.ensure_idle().await?;
         }
+        self.evicted.insert(tenant_id.clone());
         if let Some(runtime) = self.runtimes.remove(tenant_id) {
             runtime.stop();
             Ok(true)
@@ -361,6 +370,11 @@ impl TenantSupervisor {
         self.runtimes
             .get(tenant_id)
             .is_some_and(HostedTenantRuntime::is_running)
+    }
+
+    /// Whether the tenant was evicted and its runtime has not started since.
+    pub fn is_evicted(&self, tenant_id: &TenantId) -> bool {
+        self.evicted.contains(tenant_id)
     }
 
     pub fn active_count(&self) -> usize {
