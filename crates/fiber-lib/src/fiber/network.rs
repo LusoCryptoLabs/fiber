@@ -2104,6 +2104,7 @@ where
                 external_funding_timeout_seconds: config.external_funding_timeout_seconds,
                 external_funding: Default::default(),
                 is_internal_channel: false,
+                peer_response_timeout_ms: config.peer_channel_response_timeout_ms(),
             },
             inflight_payments: Default::default(),
             pending_trampoline_settlements: Default::default(),

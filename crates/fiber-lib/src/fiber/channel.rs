@@ -482,6 +482,8 @@ pub struct ChannelEphemeralConfig {
     pub is_internal_channel: bool,
     // Runtime state for external funding flow; this is intentionally not persisted.
     pub external_funding: ExternalFundingRuntime,
+    // How long to wait for the peer's response before closing by force, in milliseconds.
+    pub peer_response_timeout_ms: u64,
 }
 
 impl Default for ChannelEphemeralConfig {
@@ -491,6 +493,7 @@ impl Default for ChannelEphemeralConfig {
             external_funding_timeout_seconds: DEFAULT_EXTERNAL_FUNDING_TIMEOUT_SECONDS,
             is_internal_channel: false,
             external_funding: Default::default(),
+            peer_response_timeout_ms: PEER_CHANNEL_RESPONSE_TIMEOUT,
         }
     }
 }
@@ -5701,12 +5704,12 @@ impl ReestablishTimer {
         }
     }
 
-    fn expired(self, now: u64) -> bool {
-        matches!(self, Self::RunningSince(_)) && self.elapsed(now) > REESTABLISH_TIMEOUT
+    fn expired(self, now: u64, limit: u64) -> bool {
+        matches!(self, Self::RunningSince(_)) && self.elapsed(now) > limit
     }
 
-    fn remaining_millis(self, now: u64) -> u64 {
-        REESTABLISH_TIMEOUT.saturating_sub(self.elapsed(now)) + 1
+    fn remaining_millis(self, now: u64, limit: u64) -> u64 {
+        limit.saturating_sub(self.elapsed(now)) + 1
     }
 }
 
@@ -6501,7 +6504,7 @@ impl ChannelActorState {
                 self.reestablishing && self.connectivity_state == ChannelConnectivityState::Syncing;
             return !await_reestablish_handshake
                 && now_timestamp_as_millis_u64().saturating_sub(started)
-                    > PEER_CHANNEL_RESPONSE_TIMEOUT;
+                    > self.ephemeral_config.peer_response_timeout_ms;
         }
         // Hosted signers can pause without a transport failure; TLC and closing deadlines remain.
         if self.ephemeral_config.is_internal_channel {
@@ -6516,7 +6519,7 @@ impl ChannelActorState {
             // depends on the system's clock source, not all system clocks are monotonic,
             // using saturating_sub to avoid potential underflow
             let elapsed = now_timestamp_as_millis_u64().saturating_sub(timestamp);
-            elapsed > PEER_CHANNEL_RESPONSE_TIMEOUT && !self.reestablishing
+            elapsed > self.ephemeral_config.peer_response_timeout_ms && !self.reestablishing
         } else {
             false
         }
@@ -6536,21 +6539,27 @@ impl ChannelActorState {
         can_force_close && self.reestablish_timed_out(now)
     }
 
+    /// The online time a reconnected peer may take to reestablish: Fiber's five minutes, or the
+    /// configured peer response timeout when that is longer (a tenant's signer in a browser may
+    /// take a while).
+    fn reestablish_limit(&self) -> u64 {
+        REESTABLISH_TIMEOUT.max(self.ephemeral_config.peer_response_timeout_ms)
+    }
+
     fn reestablish_timed_out(&self, now: u64) -> bool {
+        let limit = self.reestablish_limit();
         self.reestablishing
             && self.connectivity_state == ChannelConnectivityState::Syncing
             && self
                 .reestablish_timer
-                .is_some_and(|timer| timer.expired(now))
+                .is_some_and(|timer| timer.expired(now, limit))
     }
 
     fn reestablish_timeout_delay(&self) -> Duration {
-        Duration::from_millis(
-            self.reestablish_timer
-                .map_or(REESTABLISH_TIMEOUT + 1, |timer| {
-                    timer.remaining_millis(now_timestamp_as_millis_u64())
-                }),
-        )
+        let limit = self.reestablish_limit();
+        Duration::from_millis(self.reestablish_timer.map_or(limit + 1, |timer| {
+            timer.remaining_millis(now_timestamp_as_millis_u64(), limit)
+        }))
     }
 
     pub fn set_waiting_ack(&mut self, myself: &ActorRef<ChannelActorMessage>, waiting_ack: bool) {
@@ -6561,14 +6570,13 @@ impl ChannelActorState {
             "[ack] set_waiting_ack(false)"
         });
         if waiting_ack {
+            let timeout = self.ephemeral_config.peer_response_timeout_ms;
             let delay = if let Some(started) = self.peer_response_wait_v2() {
                 self.waiting_peer_response = Some(started);
-                PEER_CHANNEL_RESPONSE_TIMEOUT
-                    .saturating_sub(now_timestamp_as_millis_u64().saturating_sub(started))
-                    + 1
+                timeout.saturating_sub(now_timestamp_as_millis_u64().saturating_sub(started)) + 1
             } else {
                 self.set_waiting_peer_response();
-                PEER_CHANNEL_RESPONSE_TIMEOUT
+                timeout
             };
             myself.send_after(Duration::from_millis(delay), || {
                 ChannelActorMessage::Event(ChannelEvent::CheckActiveChannel)
@@ -11622,7 +11630,9 @@ where
                 .waiting_peer_response
                 .map_or(started, |old| old.min(started)),
         );
-        let remaining = PEER_CHANNEL_RESPONSE_TIMEOUT
+        let remaining = state
+            .ephemeral_config
+            .peer_response_timeout_ms
             .saturating_sub(crate::now_timestamp_as_millis_u64().saturating_sub(started));
         let channel_id = state.id;
         self.network
@@ -13052,23 +13062,68 @@ mod tests {
         assert_eq!(paused, ReestablishTimer::PausedAfter(online));
         let reconnect = start + online + REESTABLISH_TIMEOUT * 100;
         assert_eq!(paused.elapsed(reconnect), online);
-        assert!(!paused.expired(reconnect));
+        assert!(!paused.expired(reconnect, REESTABLISH_TIMEOUT));
         assert_eq!(paused.pause(reconnect), paused);
         let resumed = paused.resume(reconnect);
         assert_eq!(resumed.elapsed(reconnect), online);
         assert_eq!(
-            resumed.remaining_millis(reconnect),
+            resumed.remaining_millis(reconnect, REESTABLISH_TIMEOUT),
             REESTABLISH_TIMEOUT - online + 1
         );
         // Duplicate reconnect/handshake events must not grant another window.
         assert_eq!(resumed.resume(reconnect + online), resumed);
-        assert!(!resumed.expired(reconnect + REESTABLISH_TIMEOUT - online));
-        assert!(resumed.expired(reconnect + REESTABLISH_TIMEOUT - online + 1));
+        assert!(!resumed.expired(
+            reconnect + REESTABLISH_TIMEOUT - online,
+            REESTABLISH_TIMEOUT
+        ));
+        assert!(resumed.expired(
+            reconnect + REESTABLISH_TIMEOUT - online + 1,
+            REESTABLISH_TIMEOUT
+        ));
         let expired_pause = resumed.pause(reconnect + online);
-        assert!(!expired_pause.expired(reconnect + online));
+        assert!(!expired_pause.expired(reconnect + online, REESTABLISH_TIMEOUT));
         let resumed_expired = expired_pause.resume(reconnect + online * 10);
-        assert_eq!(resumed_expired.remaining_millis(reconnect + online * 10), 1);
-        assert!(resumed_expired.expired(reconnect + online * 10));
+        assert_eq!(
+            resumed_expired.remaining_millis(reconnect + online * 10, REESTABLISH_TIMEOUT),
+            1
+        );
+        assert!(resumed_expired.expired(reconnect + online * 10, REESTABLISH_TIMEOUT));
+    }
+
+    #[test]
+    fn peer_response_timeout_follows_the_configured_timeout() {
+        let mut state =
+            channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+        state.state = ChannelState::ChannelReady;
+        // A peer that has not answered for a little more than Fiber's default.
+        state.waiting_peer_response =
+            Some(now_timestamp_as_millis_u64() - PEER_CHANNEL_RESPONSE_TIMEOUT - 1_000);
+        assert!(state.peer_does_not_reply_ack_in_time());
+        // A node that waits longer for its peers (a tenant's signer on a phone) keeps waiting.
+        state.ephemeral_config.peer_response_timeout_ms = 10 * PEER_CHANNEL_RESPONSE_TIMEOUT;
+        assert!(!state.peer_does_not_reply_ack_in_time());
+    }
+
+    #[test]
+    fn reestablish_timeout_follows_a_longer_peer_timeout() {
+        let mut state =
+            channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+        state.state = ChannelState::ChannelReady;
+        state.reestablishing = true;
+        state.connectivity_state = ChannelConnectivityState::Syncing;
+        let now = 10 * REESTABLISH_TIMEOUT;
+        state.reestablish_timer = Some(ReestablishTimer::RunningSince(
+            now - REESTABLISH_TIMEOUT - 1,
+        ));
+        // Fiber's default: past its reestablish timeout, it gives up.
+        assert!(state.is_reestablish_stalled(now));
+        // A node that waits longer for its peers waits as long here.
+        state.ephemeral_config.peer_response_timeout_ms = 3 * REESTABLISH_TIMEOUT;
+        assert!(!state.is_reestablish_stalled(now));
+        state.reestablish_timer = Some(ReestablishTimer::RunningSince(
+            now - 3 * REESTABLISH_TIMEOUT - 1,
+        ));
+        assert!(state.is_reestablish_stalled(now));
     }
 
     fn channel_state_with_limits(

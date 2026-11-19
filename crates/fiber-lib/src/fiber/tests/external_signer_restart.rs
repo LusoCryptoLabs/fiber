@@ -2088,24 +2088,38 @@ async fn test_external_signer_buffer_overflow_disconnects_and_recovers() {
 /// Crash after accepting a signature, before running its protocol continuation.
 #[tokio::test]
 async fn test_tenant_restart_after_accepting_revoke_signature() {
-    check_restart_after_accepting_signature(ChannelSigningTransition::SendRevokeAndAck).await;
+    // Boxed: the body is large and the debug-build test stack has little room left.
+    Box::pin(check_restart_after_accepting_signature(
+        ChannelSigningTransition::SendRevokeAndAck,
+    ))
+    .await;
 }
 
 #[tokio::test]
 async fn test_tenant_restart_after_accepting_commitment_signature() {
-    check_restart_after_accepting_signature(ChannelSigningTransition::SendCommitmentSigned).await;
+    // Boxed: the body is large and the debug-build test stack has little room left.
+    Box::pin(check_restart_after_accepting_signature(
+        ChannelSigningTransition::SendCommitmentSigned,
+    ))
+    .await;
 }
 
 #[tokio::test]
 async fn test_tenant_restart_after_accepting_received_commitment_signature() {
-    check_restart_after_accepting_signature(ChannelSigningTransition::CompleteReceivedCommitment)
-        .await;
+    // Boxed: the body is large and the debug-build test stack has little room left.
+    Box::pin(check_restart_after_accepting_signature(
+        ChannelSigningTransition::CompleteReceivedCommitment,
+    ))
+    .await;
 }
 
 #[tokio::test]
 async fn test_tenant_restart_after_accepting_received_revoke_signature() {
-    check_restart_after_accepting_signature(ChannelSigningTransition::CompleteReceivedRevokeAndAck)
-        .await;
+    // Boxed: the body is large and the debug-build test stack has little room left.
+    Box::pin(check_restart_after_accepting_signature(
+        ChannelSigningTransition::CompleteReceivedRevokeAndAck,
+    ))
+    .await;
 }
 
 async fn check_restart_after_accepting_signature(checkpoint: ChannelSigningTransition) {

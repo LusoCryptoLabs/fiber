@@ -215,6 +215,18 @@ pub struct FiberConfig {
     #[default(None)]
     pub auto_accept_channel_udt_funding_amount: Option<std::collections::HashMap<String, u128>>,
 
+    /// How long a channel waits for its peer's response before closing by force, in
+    /// milliseconds, and the least a reconnected peer may take to reestablish. A hosted LSP whose
+    /// tenants sign in a browser or on a phone may need far longer than a node's own signer.
+    /// [default: 30000]
+    #[arg(
+        name = "FIBER_PEER_CHANNEL_RESPONSE_TIMEOUT_MS",
+        long = "fiber-peer-channel-response-timeout-ms",
+        env,
+        help = "How long a channel waits for its peer's response before closing by force, in milliseconds. [default: 30000]"
+    )]
+    pub peer_channel_response_timeout_ms: Option<u64>,
+
     /// The expiry delta to forward a tlc, in milliseconds. [default: 86400000 (1 day)]
     #[arg(
         name = "FIBER_TLC_EXPIRY_DELTA",
@@ -652,6 +664,11 @@ impl FiberConfig {
         self.auto_accept_channel_udt_funding_amount
             .clone()
             .unwrap_or_default()
+    }
+
+    pub fn peer_channel_response_timeout_ms(&self) -> u64 {
+        self.peer_channel_response_timeout_ms
+            .unwrap_or(super::channel::PEER_CHANNEL_RESPONSE_TIMEOUT)
     }
 
     pub fn tlc_expiry_delta(&self) -> u64 {
