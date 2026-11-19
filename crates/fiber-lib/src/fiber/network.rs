@@ -1169,6 +1169,10 @@ pub enum PublicNetworkCommand {
         PeerDisconnectReason,
         Option<RpcReplyPort<Result<(), String>>>,
     ),
+    // What to fund for a channel one node opens from now on, in place of the default: a hosted LSP
+    // rents a merchant more room to receive without a restart. None goes back to the default.
+    // Kept in memory only: whoever sets it sets it again after a restart.
+    SetPeerAcceptFunding(Pubkey, Option<u64>, RpcReplyPort<Result<(), String>>),
     SeedPeerReconnectBackoff(PeerId, PeerReconnectTrigger),
     PeerReconnectBackoffTick(PeerId, u32),
     // Save the address of a peer to the peer store, the address here must be a valid
@@ -2083,6 +2087,11 @@ where
             open_channel_auto_accept_min_ckb_funding_amount: config
                 .open_channel_auto_accept_min_ckb_funding_amount(),
             auto_accept_channel_ckb_funding_amount: config.auto_accept_channel_ckb_funding_amount(),
+            auto_accept_channel_ckb_funding_amount_by_peer: config
+                .auto_accept_channel_ckb_funding_amount_by_peer()
+                // A config mistake stops the node at start rather than funding a merchant less.
+                .unwrap_or_else(|e| panic!("{e}")),
+            auto_accept_channel_udt_funding_amount: config.auto_accept_channel_udt_funding_amount(),
             pending_channels_number_limit: config
                 .pending_channels_number_limit
                 .unwrap_or(DEFAULT_PENDING_CHANNELS_NUMBER_LIMIT),
@@ -2337,23 +2346,38 @@ where
                     .await
                 {
                     Ok(()) => {
+                        let accept_amount = state
+                            .auto_accept_channel_ckb_funding_amount_by_peer
+                            .get(&peer_pubkey)
+                            .copied()
+                            .unwrap_or(state.auto_accept_channel_ckb_funding_amount);
                         let auto_accept = if let Some(udt_type_script) =
                             open_channel.funding_udt_type_script.as_ref()
                         {
                             is_udt_type_auto_accept(udt_type_script, open_channel.funding_amount)
                         } else {
-                            state.auto_accept_channel_ckb_funding_amount > 0
+                            accept_amount > 0
                                 && open_channel.funding_amount
                                     >= state.open_channel_auto_accept_min_ckb_funding_amount as u128
                         };
                         if auto_accept {
+                            // A token channel gets the node's own tokens only when the config
+                            // names that token (`auto_accept_channel_udt_funding_amount`).
+                            let funding_amount = match open_channel.funding_udt_type_script.as_ref()
+                            {
+                                Some(udt) => get_udt_info(udt)
+                                    .and_then(|info| {
+                                        state
+                                            .auto_accept_channel_udt_funding_amount
+                                            .get(&info.name)
+                                            .copied()
+                                    })
+                                    .unwrap_or(0),
+                                None => accept_amount as u128,
+                            };
                             let accept_channel = AcceptChannelCommand {
                                 temp_channel_id,
-                                funding_amount: if open_channel.funding_udt_type_script.is_some() {
-                                    0
-                                } else {
-                                    state.auto_accept_channel_ckb_funding_amount as u128
-                                },
+                                funding_amount,
                                 shutdown_script: None,
                                 max_tlc_number_in_flight: None,
                                 max_tlc_value_in_flight: None,
@@ -7037,6 +7061,24 @@ where
                 }
                 Ok(())
             }
+            PublicNetworkCommand::SetPeerAcceptFunding(pubkey, amount, reply) => {
+                match amount {
+                    Some(amount) => {
+                        state
+                            .fiber
+                            .auto_accept_channel_ckb_funding_amount_by_peer
+                            .insert(pubkey, amount);
+                    }
+                    None => {
+                        state
+                            .fiber
+                            .auto_accept_channel_ckb_funding_amount_by_peer
+                            .remove(&pubkey);
+                    }
+                }
+                let _ = reply.send(Ok(()));
+                Ok(())
+            }
             PublicNetworkCommand::DisconnectPeer(pubkey, reason, reply) => {
                 let session = state
                     .public
@@ -7398,6 +7440,10 @@ pub struct FiberActorState<S, C> {
     open_channel_auto_accept_min_ckb_funding_amount: u64,
     // The default amount of CKB to be funded when auto accepting a channel.
     auto_accept_channel_ckb_funding_amount: u64,
+    // What to fund instead for particular nodes (a hosted LSP's merchant tenants).
+    auto_accept_channel_ckb_funding_amount_by_peer: HashMap<Pubkey, u64>,
+    // What to fund in a token channel, by the token's name in the whitelist; none for any other.
+    auto_accept_channel_udt_funding_amount: HashMap<String, u128>,
     pending_channels_number_limit: usize,
     // The default expiry delta to forward tlcs.
     tlc_expiry_delta: u64,

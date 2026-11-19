@@ -3249,6 +3249,226 @@ async fn test_auto_accept_pending_channels_peer_number_limit() {
     expect_channel_created(&mut node, second_peer.pubkey).await;
 }
 
+async fn accepted_channel_funding(
+    node: &mut NetworkNode,
+    peer: &NetworkNode,
+    funding_amount: u128,
+) -> u128 {
+    open_channel_from_peer(peer, node.pubkey, funding_amount).await;
+    let pubkey = peer.pubkey;
+    let channel_id = node
+        .expect_to_process_event(|event| match event {
+            NetworkServiceEvent::ChannelCreated(event_pubkey, channel_id)
+                if event_pubkey == &pubkey =>
+            {
+                Some(*channel_id)
+            }
+            _ => None,
+        })
+        .await;
+    loop {
+        if let Some(state) = node.get_channel_actor_state_unchecked(channel_id) {
+            break state.to_local_amount;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn test_auto_accept_funds_a_listed_peer_with_its_own_amount() {
+    let funding_amount = 100_000_000_000u128;
+    let default = DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT;
+    let more = default * 10;
+    let mut merchant = NetworkNode::new().await;
+    let mut other = NetworkNode::new().await;
+    let listed = hex::encode(merchant.pubkey.serialize());
+    let mut node = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .fiber_config_updater(move |config| {
+                config.auto_accept_channel_ckb_funding_amount = Some(default);
+                config.auto_accept_channel_ckb_funding_amount_by_peer =
+                    Some(std::collections::HashMap::from([(listed, more)]));
+            })
+            .build(),
+    )
+    .await;
+    merchant.connect_to(&mut node).await;
+    other.connect_to(&mut node).await;
+
+    let listed_funded = accepted_channel_funding(&mut node, &merchant, funding_amount).await;
+    let other_funded = accepted_channel_funding(&mut node, &other, funding_amount).await;
+    // The listed node got the more it was given; the other, as control, the default.
+    assert_eq!(
+        listed_funded - other_funded,
+        (more - default) as u128,
+        "{listed_funded} {other_funded}"
+    );
+}
+
+#[tokio::test]
+async fn test_auto_accept_amount_by_peer_refuses_a_key_that_is_not_one() {
+    let config = crate::fiber::config::FiberConfig {
+        auto_accept_channel_ckb_funding_amount_by_peer: Some(std::collections::HashMap::from([(
+            "02nothex".to_string(),
+            1,
+        )])),
+        ..Default::default()
+    };
+    assert!(config
+        .auto_accept_channel_ckb_funding_amount_by_peer()
+        .is_err());
+}
+
+#[tokio::test]
+async fn test_auto_accept_amount_for_a_peer_set_at_run_time() {
+    // A hosted LSP rents a merchant more room to receive without a restart: set, the merchant's
+    // next channel is funded its amount and another node's the default; unset, the merchant's
+    // next one gets the default again.
+    let funding_amount = 100_000_000_000u128;
+    let default = DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT;
+    let more = default * 10;
+    let mut merchant = NetworkNode::new().await;
+    let mut other = NetworkNode::new().await;
+    let mut node = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .rpc_config(Some(gen_rpc_config()))
+            .fiber_config_updater(move |config| {
+                config.auto_accept_channel_ckb_funding_amount = Some(default);
+            })
+            .build(),
+    )
+    .await;
+    merchant.connect_to(&mut node).await;
+    other.connect_to(&mut node).await;
+
+    // Through the RPC the gateway calls.
+    let merchant_key =
+        fiber_json_types::Pubkey::from_slice(&merchant.pubkey.serialize()).expect("a public key");
+    async fn set(node: &NetworkNode, pubkey: fiber_json_types::Pubkey, amount: Option<u64>) {
+        let res: Result<(), String> = node
+            .send_rpc_request(
+                "set_peer_accept_funding",
+                crate::rpc::peer::SetPeerAcceptFundingParams { pubkey, amount },
+            )
+            .await;
+        res.expect("set_peer_accept_funding");
+    }
+    set(&node, merchant_key, Some(more)).await;
+
+    let rented = accepted_channel_funding(&mut node, &merchant, funding_amount).await;
+    let plain = accepted_channel_funding(&mut node, &other, funding_amount).await;
+    assert_eq!(
+        rented - plain,
+        (more - default) as u128,
+        "set: the merchant gets more, the other (control) the default"
+    );
+    set(&node, merchant_key, None).await;
+    let after = accepted_channel_funding(&mut node, &merchant, funding_amount).await;
+    assert_eq!(
+        after, plain,
+        "unset: the merchant's next channel gets the default"
+    );
+}
+
+#[tokio::test]
+async fn test_auto_accept_funds_a_token_channel_with_the_named_amount() {
+    // A hosted LSP gives its tenants room to be paid in a token: a channel of a token the config
+    // names is accepted with that much of the node's own; a node that names none, as control,
+    // accepts it with none, as before.
+    // A token of its own in the mock whitelist, auto accepted from 1, which no other test uses.
+    let code_hash = ckb_types::H256([0x5a; 32]);
+    crate::ckb::tests::test_utils::MOCK_CONTEXT
+        .write()
+        .expect("mock context")
+        .contracts_context
+        .contracts
+        .udt_whitelist
+        .0
+        .push(fiber_types::UdtArgInfo {
+            name: "Acceptor Token".to_string(),
+            script: fiber_types::UdtScript {
+                code_hash: code_hash.clone(),
+                hash_type: ckb_types::core::ScriptHashType::Type,
+                args: "0x.*".to_string(),
+            },
+            auto_accept_amount: Some(1),
+            cell_deps: vec![],
+        });
+    let token = ckb_types::packed::Script::new_builder()
+        .code_hash(code_hash.pack())
+        .hash_type(ckb_types::core::ScriptHashType::Type)
+        .args([7u8; 32].to_vec().pack())
+        .build();
+    let funding_amount = 1_000_000_000u128;
+    let given = 400_000_000u128;
+    let mut tenant = NetworkNode::new().await;
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .fiber_config_updater(move |config| {
+                config.auto_accept_channel_udt_funding_amount = Some(
+                    std::collections::HashMap::from([("Acceptor Token".to_string(), given)]),
+                );
+            })
+            .build(),
+    )
+    .await;
+    let mut bare = NetworkNode::new().await;
+    tenant.connect_to(&mut lsp).await;
+    tenant.connect_to(&mut bare).await;
+
+    let mut funded = Vec::new();
+    for node in [&mut lsp, &mut bare] {
+        let message = |rpc_reply| {
+            NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
+                OpenChannelCommand {
+                    pubkey: node.pubkey,
+                    public: true,
+                    one_way: false,
+                    shutdown_script: None,
+                    funding_amount,
+                    funding_udt_type_script: Some(token.clone()),
+                    commitment_fee_rate: None,
+                    commitment_delay_epoch: None,
+                    funding_fee_rate: None,
+                    tlc_expiry_delta: None,
+                    tlc_min_value: None,
+                    tlc_fee_proportional_millionths: None,
+                    max_tlc_number_in_flight: None,
+                    max_tlc_value_in_flight: None,
+                },
+                rpc_reply,
+            ))
+        };
+        call!(tenant.network_actor, message)
+            .expect("tenant alive")
+            .expect("open a token channel");
+        let pubkey = tenant.pubkey;
+        let channel_id = node
+            .expect_to_process_event(|event| match event {
+                NetworkServiceEvent::ChannelCreated(event_pubkey, channel_id)
+                    if event_pubkey == &pubkey =>
+                {
+                    Some(*channel_id)
+                }
+                _ => None,
+            })
+            .await;
+        let state = loop {
+            if let Some(state) = node.get_channel_actor_state_unchecked(channel_id) {
+                break state;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert_eq!(state.funding_udt_type_script, Some(token.clone()));
+        funded.push(state.to_local_amount);
+    }
+    assert_eq!(
+        funded,
+        vec![given, 0],
+        "the named token's amount, then none"
+    );
+}
+
 #[tokio::test]
 async fn test_malicious_open_channel_reserved_overflow_rejected_before_pending_accept() {
     let mut node = NetworkNode::new().await;

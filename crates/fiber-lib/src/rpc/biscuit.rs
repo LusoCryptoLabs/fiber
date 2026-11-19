@@ -162,6 +162,7 @@ fn build_rules() -> HashMap<&'static str, AuthRule> {
     // peer
     b.rule("connect_peer", r#"allow if write("peers");"#);
     b.rule("disconnect_peer", r#"allow if write("peers");"#);
+    b.rule("set_peer_accept_funding", r#"allow if write("peers");"#);
     b.rule("list_peers", r#"allow if read("peers");"#);
 
     // watchtower

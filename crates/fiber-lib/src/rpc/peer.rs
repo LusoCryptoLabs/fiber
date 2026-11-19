@@ -12,7 +12,9 @@ use tentacle::utils::TransportType;
 use ractor::call;
 use ractor::ActorRef;
 
-pub use fiber_json_types::{ConnectPeerParams, DisconnectPeerParams, ListPeersResult, PeerInfo};
+pub use fiber_json_types::{
+    ConnectPeerParams, DisconnectPeerParams, ListPeersResult, PeerInfo, SetPeerAcceptFundingParams,
+};
 
 /// Convert a JSON-RPC transport type to the internal tentacle transport type.
 fn to_transport_type(t: fiber_json_types::TransportType) -> TransportType {
@@ -38,6 +40,14 @@ trait PeerRpc {
     /// List connected peers
     #[method(name = "list_peers")]
     async fn list_peers(&self) -> Result<ListPeersResult, ErrorObjectOwned>;
+
+    /// Set what this node funds for a channel one peer opens, from now on, in place of the
+    /// default; none goes back to the default. Kept until the node restarts.
+    #[method(name = "set_peer_accept_funding")]
+    async fn set_peer_accept_funding(
+        &self,
+        params: SetPeerAcceptFundingParams,
+    ) -> Result<(), ErrorObjectOwned>;
 }
 
 pub struct PeerRpcServerImpl {
@@ -65,6 +75,13 @@ impl PeerRpcServer for PeerRpcServerImpl {
     /// List connected peers
     async fn list_peers(&self) -> Result<ListPeersResult, ErrorObjectOwned> {
         self.list_peers().await
+    }
+
+    async fn set_peer_accept_funding(
+        &self,
+        params: SetPeerAcceptFundingParams,
+    ) -> Result<(), ErrorObjectOwned> {
+        self.set_peer_accept_funding(params).await
     }
 }
 
@@ -105,6 +122,20 @@ impl PeerRpcServerImpl {
         }
 
         Err(rpc_error("either `address` or `pubkey` is required"))
+    }
+
+    pub async fn set_peer_accept_funding(
+        &self,
+        params: SetPeerAcceptFundingParams,
+    ) -> Result<(), ErrorObjectOwned> {
+        let pubkey = Pubkey::try_from(params.pubkey).rpc_err()?;
+        let amount = params.amount;
+        let message = |rpc_reply| {
+            NetworkActorMessage::new_command(PublicNetworkCommand::SetPeerAcceptFunding(
+                pubkey, amount, rpc_reply,
+            ))
+        };
+        crate::handle_actor_call!(self.actor, message, params)
     }
 
     pub async fn disconnect_peer(

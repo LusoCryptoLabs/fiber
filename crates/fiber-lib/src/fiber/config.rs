@@ -197,6 +197,24 @@ pub struct FiberConfig {
     )]
     pub auto_accept_channel_ckb_funding_amount: Option<u64>,
 
+    /// What to fund when auto accepting a channel from one particular node, in shannons, by its
+    /// public key in hex; other nodes get `auto_accept_channel_ckb_funding_amount`. A hosted LSP
+    /// gives a merchant tenant more room to receive this way. Loaded from config files only.
+    #[arg(skip)]
+    #[serde(default)]
+    #[default(None)]
+    pub auto_accept_channel_ckb_funding_amount_by_peer:
+        Option<std::collections::HashMap<String, u64>>,
+
+    /// What to fund when auto accepting a channel of a token, in its smallest unit, by the token's
+    /// name in `udt_whitelist`; a token not named here is accepted with none of the node's own, as
+    /// before. A hosted LSP gives its tenants room to be paid in the token this way. Loaded from
+    /// config files only.
+    #[arg(skip)]
+    #[serde(default)]
+    #[default(None)]
+    pub auto_accept_channel_udt_funding_amount: Option<std::collections::HashMap<String, u128>>,
+
     /// The expiry delta to forward a tlc, in milliseconds. [default: 86400000 (1 day)]
     #[arg(
         name = "FIBER_TLC_EXPIRY_DELTA",
@@ -605,6 +623,35 @@ impl FiberConfig {
     pub fn auto_accept_channel_ckb_funding_amount(&self) -> u64 {
         self.auto_accept_channel_ckb_funding_amount
             .unwrap_or(DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT)
+    }
+
+    /// The amounts of `auto_accept_channel_ckb_funding_amount_by_peer`, by node. A key that is
+    /// not a public key is an error, so a mistyped merchant is not silently given the default.
+    pub fn auto_accept_channel_ckb_funding_amount_by_peer(
+        &self,
+    ) -> std::result::Result<std::collections::HashMap<fiber_types::Pubkey, u64>, String> {
+        self.auto_accept_channel_ckb_funding_amount_by_peer
+            .iter()
+            .flatten()
+            .map(|(key, amount)| {
+                let bytes = hex::decode(key.trim_start_matches("0x")).map_err(|e| {
+                    format!("auto_accept_channel_ckb_funding_amount_by_peer: {key}: {e}")
+                })?;
+                let pubkey = fiber_types::Pubkey::from_slice(&bytes).map_err(|e| {
+                    format!("auto_accept_channel_ckb_funding_amount_by_peer: {key}: {e}")
+                })?;
+                Ok((pubkey, *amount))
+            })
+            .collect()
+    }
+
+    /// The amounts of `auto_accept_channel_udt_funding_amount`, by token name.
+    pub fn auto_accept_channel_udt_funding_amount(
+        &self,
+    ) -> std::collections::HashMap<String, u128> {
+        self.auto_accept_channel_udt_funding_amount
+            .clone()
+            .unwrap_or_default()
     }
 
     pub fn tlc_expiry_delta(&self) -> u64 {

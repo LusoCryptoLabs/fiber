@@ -1,9 +1,10 @@
 //! Peer management types for the Fiber Network JSON-RPC API.
 
 use crate::schema_helpers::*;
-use crate::serde_utils::Pubkey;
+use crate::serde_utils::{Pubkey, U64Hex};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_with::serde_as;
 
 /// The type of transport to filter by when resolving peer addresses.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema)]
@@ -33,6 +34,19 @@ pub struct ConnectPeerParams {
     /// If not specified, the node uses target-specific defaults:
     /// native builds choose from `tcp` addresses only, while wasm builds choose from `ws`/`wss`.
     pub addr_type: Option<TransportType>,
+}
+
+/// Parameters for setting what the node funds for a channel one peer opens.
+#[serde_as]
+#[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
+pub struct SetPeerAcceptFundingParams {
+    /// The public key of the peer.
+    pub pubkey: Pubkey,
+    /// The CKB to fund, in shannons, for a channel this peer opens from now on, in place of
+    /// `auto_accept_channel_ckb_funding_amount`. None goes back to that default.
+    #[serde_as(as = "Option<U64Hex>")]
+    #[schemars(schema_with = "schema_as_uint_hex_optional")]
+    pub amount: Option<u64>,
 }
 
 /// Parameters for disconnecting from a peer.

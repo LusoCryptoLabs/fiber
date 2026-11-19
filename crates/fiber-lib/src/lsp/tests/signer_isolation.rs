@@ -617,6 +617,7 @@ async fn tenant_rpc_allowlist_rejects_control_methods_but_reaches_payment_valida
         "abandon_channel",
         "connect_peer",
         "disconnect_peer",
+        "set_peer_accept_funding",
         "node_info",
         "lsp_get_status",
         "lsp_list_tenants",

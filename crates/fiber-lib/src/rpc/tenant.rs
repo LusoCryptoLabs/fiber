@@ -184,6 +184,7 @@ pub(crate) const OPERATOR_ONLY_METHODS: &[&str] = &[
     "remove_tlc",
     "send_btc",
     "send_payment_with_router",
+    "set_peer_accept_funding",
     "sign_external_funding_tx",
     "submit_commitment_transaction",
     "update_local_settlement",

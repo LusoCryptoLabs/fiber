@@ -66,6 +66,7 @@ You may refer to the e2e test cases in the `tests/bruno/e2e` directory for examp
         * [Method `connect_peer`](#peer-connect_peer)
         * [Method `disconnect_peer`](#peer-disconnect_peer)
         * [Method `list_peers`](#peer-list_peers)
+        * [Method `set_peer_accept_funding`](#peer-set_peer_accept_funding)
     * [Module Prof](#module-prof)
         * [Method `pprof`](#prof-pprof)
     * [Module Subscription](#module-subscription)
@@ -1308,6 +1309,26 @@ List connected peers
 ##### Returns
 
 * `peers` - <em>Vec<[PeerInfo](#type-peerinfo)></em>, A list of connected peers.
+
+---
+
+
+
+<a id="peer-set_peer_accept_funding"></a>
+#### Method `set_peer_accept_funding`
+
+Set what this node funds for a channel one peer opens, from now on, in place of the
+ default; none goes back to the default. Kept until the node restarts.
+
+##### Params
+
+* `pubkey` - <em>[Pubkey](#type-pubkey)</em>, The public key of the peer.
+* `amount` - <em>`Option<u64>`</em>, The CKB to fund, in shannons, for a channel this peer opens from now on, in place of
+ `auto_accept_channel_ckb_funding_amount`. None goes back to that default.
+
+##### Returns
+
+* None
 
 ---
 
