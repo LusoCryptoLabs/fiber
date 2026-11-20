@@ -57,6 +57,9 @@ pub const ARCHIVED_V1_PREFIX: u8 = 240;
 // this line adds, in the root store or in a namespaced store, starts with a byte from
 // this block. No migration and no version stamp go with it: these rows are only read
 // by this line. Allocation: 176 node side fixes, 177..=179 LSP service and config.
+/// LSP metadata namespace: one empty row per hosted payment delivery not final yet
+/// (`b"\xb1lsp/delivery-pending/"` + incoming channel id + incoming TLC id).
+pub const LSP_DELIVERY_PENDING_PREFIX: u8 = 177;
 #[cfg(feature = "watchtower")]
 mod watchtower {
     pub const WATCHTOWER_CHANNEL_PREFIX: u8 = 224;
