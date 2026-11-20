@@ -33,6 +33,17 @@ const FEE_RATE_WEIGHT_SCALE: u128 = 1000;
 /// of room for legitimate fee spikes while keeping the worst-case fee tiny.
 pub(crate) const MAX_FUNDING_FEE_RATE: u64 = DEFAULT_FEE_RATE * 100;
 
+/// The fee rate of a funding or a cooperative close whose caller named none: what the CKB node
+/// asks now, the least its pool takes (`tx_pool_info.min_fee_rate`) or the median of its recent
+/// blocks (`get_fee_rate_statistics`), whichever is more; never under `DEFAULT_FEE_RATE` and never
+/// over `MAX_FUNDING_FEE_RATE`, past which an acceptor refuses an opening. A funding at the least
+/// rate waited 2 h 38 min in a testnet pool whose blocks paid 25 to 70 times it (2026-11-08).
+pub(crate) fn pool_fee_rate_for(pool_min_fee_rate: u64, recent_median: Option<u64>) -> u64 {
+    pool_min_fee_rate
+        .max(recent_median.unwrap_or(0))
+        .clamp(DEFAULT_FEE_RATE, MAX_FUNDING_FEE_RATE)
+}
+
 fn commitment_tx_size(udt_type_script: &Option<Script>) -> usize {
     let commitment_lock_args_len = ChannelFeatures::LOCK_ARGS_LEN;
     let commitment_lock_script = get_script_by_contract(

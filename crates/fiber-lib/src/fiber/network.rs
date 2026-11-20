@@ -148,6 +148,8 @@ pub const FIBER_PROTOCOL_ID: ProtocolId = ProtocolId::new(42);
 pub const GOSSIP_PROTOCOL_ID: ProtocolId = ProtocolId::new(43);
 
 pub const DEFAULT_CHAIN_ACTOR_TIMEOUT: u64 = 300000;
+/// How long an opening or a close waits for the pool's fee rate before it takes the least.
+const POOL_FEE_RATE_TIMEOUT_MS: u64 = 10_000;
 
 // TODO: make it configurable
 pub const CKB_TX_TRACING_CONFIRMATIONS: u64 = 4;
@@ -8379,6 +8381,13 @@ where
         } = open_channel;
         let remote_pubkey = pubkey;
         self.check_feature_compatibility(&remote_pubkey)?;
+        // This node's own wallet funds it, so the pool's rate is its own choice to make. An
+        // external funding keeps what its opener asked (or the least): its wallet checks the fee
+        // against the rate it asked for.
+        let funding_fee_rate = match funding_fee_rate {
+            Some(rate) => Some(rate),
+            None => Some(Box::pin(pool_fee_rate(&self.chain_actor)).await),
+        };
 
         if public && one_way {
             return Err(ProcessingChannelError::InvalidParameter(
@@ -9144,11 +9153,47 @@ where
         true
     }
 
+    /// Asks the pool's rate in a task and sends the close back with it (`send_command_to_channel`).
+    /// Kept out of that handler's frame, whose debug-build stack has little room left.
+    #[inline(never)]
+    fn close_at_pool_fee_rate(&self, channel_id: Hash256, command: ChannelCommand) {
+        let ChannelCommand::Shutdown(mut shutdown, rpc_reply) = command else {
+            return;
+        };
+        let floor = self
+            .store
+            .get_channel_actor_state(&channel_id)
+            .map(|state| state.commitment_fee_rate)
+            .unwrap_or(super::channel::DEFAULT_FEE_RATE);
+        let chain_actor = self.chain_actor.clone();
+        let network = self.network.clone();
+        crate::tasks::spawn(Box::pin(async move {
+            let rate = pool_fee_rate(&chain_actor).await.max(floor);
+            shutdown.fee_rate = Some(ckb_types::core::FeeRate::from_u64(rate));
+            let _ = network.send_message(FiberActorMessage::new_command(
+                FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                    channel_id,
+                    command: ChannelCommand::Shutdown(shutdown, rpc_reply),
+                }),
+            ));
+        }));
+    }
+
     async fn send_command_to_channel(
         &mut self,
         channel_id: Hash256,
         command: ChannelCommand,
     ) -> crate::Result<()> {
+        // A cooperative close with no rate asked pays what the pool asks now, at least the
+        // channel's commitment fee rate (which the channel requires): at that rate alone, 1,000, a
+        // full pool holds it as it held the fundings of 2026-11-08. The pool is asked in a task,
+        // not in this handler, and the command comes back with its rate.
+        if matches!(&command, ChannelCommand::Shutdown(shutdown, _)
+            if !shutdown.force && shutdown.fee_rate.is_none())
+        {
+            self.close_at_pool_fee_rate(channel_id, command);
+            return Ok(());
+        }
         match command {
             // Need to handle the force shutdown command specially because the ChannelActor
             // may not exist when remote peer is disconnected.
@@ -11412,6 +11457,25 @@ pub(crate) async fn start_hosted_tenant_actor<
     .await
     .map(|(actor, _)| FiberActorRef::from_fiber(&actor))
     .map_err(|error| format!("failed to start hosted tenant actor: {error}"))
+}
+
+/// The fee rate the CKB node asks now (`CkbChainMessage::PoolFeeRate`), or the least when the
+/// chain actor does not answer.
+async fn pool_fee_rate(chain_actor: &ActorRef<CkbChainMessage>) -> u64 {
+    match ractor::call_t!(
+        chain_actor,
+        CkbChainMessage::PoolFeeRate,
+        POOL_FEE_RATE_TIMEOUT_MS
+    ) {
+        Ok(rate) => rate,
+        Err(err) => {
+            warn!(
+                "No fee rate from the chain actor, using the least: {:?}",
+                err
+            );
+            super::channel::DEFAULT_FEE_RATE
+        }
+    }
 }
 
 pub(crate) fn find_type(addr: &Multiaddr) -> TransportType {

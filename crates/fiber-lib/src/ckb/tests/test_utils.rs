@@ -897,6 +897,10 @@ impl Actor for MockChainActor {
                 // ignore
             }
 
+            PoolFeeRate(reply) => {
+                let _ = reply.send(crate::fiber::channel::DEFAULT_FEE_RATE);
+            }
+
             Stop => {
                 myself.stop(Some("stop received".to_string()));
             }

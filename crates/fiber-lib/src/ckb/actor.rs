@@ -94,6 +94,9 @@ pub enum CkbChainMessage {
     CreateTxTracer(CkbTxTracer),
     RemoveTxTracers(Hash256),
     ReportSendTxError(Hash256, RpcError),
+    /// The fee rate the CKB node asks now (`pool_fee_rate_for`), for an opening or a cooperative
+    /// close whose caller named none. `DEFAULT_FEE_RATE` when the node does not say.
+    PoolFeeRate(RpcReplyPort<u64>),
 
     Stop,
 }
@@ -462,6 +465,41 @@ impl Actor for CkbChainActor {
                 state
                     .ckb_tx_tracing_actor
                     .send_message(CkbTxTracingMessage::ReportSendTxError(tx_hash, err))?;
+            }
+
+            CkbChainMessage::PoolFeeRate(reply) => {
+                let ckb_client = state.config.ckb_rpc_client();
+                let pool_min = match ckb_client.tx_pool_info().await {
+                    Ok(info) => info.min_fee_rate.value(),
+                    Err(err) => {
+                        tracing::warn!(
+                            "[{}] tx_pool_info failed, the fee rate takes the least: {:?}",
+                            myself.get_name().unwrap_or_default(),
+                            err
+                        );
+                        crate::fiber::channel::DEFAULT_FEE_RATE
+                    }
+                };
+                let median = match ckb_client.get_fee_rate_statistics(None).await {
+                    Ok(statistics) => statistics.map(|s| s.median.value()),
+                    Err(err) => {
+                        tracing::warn!(
+                            "[{}] get_fee_rate_statistics failed: {:?}",
+                            myself.get_name().unwrap_or_default(),
+                            err
+                        );
+                        None
+                    }
+                };
+                let rate = crate::fiber::fee::pool_fee_rate_for(pool_min, median);
+                debug!(
+                    "[{}] pool fee rate {} (pool min {}, recent median {:?})",
+                    myself.get_name().unwrap_or_default(),
+                    rate,
+                    pool_min,
+                    median
+                );
+                let _ = reply.send(rate);
             }
 
             CkbChainMessage::Stop => {

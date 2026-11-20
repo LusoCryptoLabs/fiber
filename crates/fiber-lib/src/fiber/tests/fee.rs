@@ -99,3 +99,24 @@ fn full_hash_feature_serializes_full_payment_hash_in_tlc() {
     assert_eq!(full_hash.len(), 97);
     assert_eq!(&full_hash[17..49], tlc.payment_hash.as_ref());
 }
+
+#[test]
+fn funding_fee_rate_follows_the_pool_within_its_bounds() {
+    use crate::fiber::fee::{pool_fee_rate_for, MAX_FUNDING_FEE_RATE};
+    // A quiet pool: the least.
+    assert_eq!(pool_fee_rate_for(1_000, None), 1_000);
+    assert_eq!(pool_fee_rate_for(1_000, Some(1_000)), 1_000);
+    // A node that says less than Fiber's least still gets the least.
+    assert_eq!(pool_fee_rate_for(0, Some(500)), 1_000);
+    // Blocks paying more than the pool's floor (testnet, 2026-11-08: 25,165 to 70,808, median 55,283).
+    assert_eq!(pool_fee_rate_for(1_000, Some(55_283)), 55_283);
+    // A pool whose floor is raised, with no transaction in recent blocks.
+    assert_eq!(pool_fee_rate_for(30_000, None), 30_000);
+    assert_eq!(pool_fee_rate_for(30_000, Some(2_000)), 30_000);
+    // Never past what an acceptor takes.
+    assert_eq!(
+        pool_fee_rate_for(1_000, Some(10_000_000)),
+        MAX_FUNDING_FEE_RATE
+    );
+    assert_eq!(pool_fee_rate_for(u64::MAX, None), MAX_FUNDING_FEE_RATE);
+}

@@ -11,7 +11,7 @@ pub mod payment;
 pub mod profiling;
 pub mod types;
 
-mod fee;
+pub(crate) mod fee;
 pub(crate) mod gossip_policy;
 mod in_flight_ckb_tx_actor;
 mod key;

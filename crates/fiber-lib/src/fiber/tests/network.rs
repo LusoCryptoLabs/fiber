@@ -3687,3 +3687,118 @@ async fn test_to_be_accepted_channels_bytes_limit() {
         .expect("open channel");
     node.expect_debug_event("ChannelPendingToBeRejected").await;
 }
+
+/// A chain whose pool asks `rate` (as `CkbChainMessage::PoolFeeRate` answers).
+#[derive(Clone, Debug)]
+struct PoolAsks(u64);
+
+#[async_trait::async_trait]
+impl MockChainActorMiddleware for PoolAsks {
+    async fn handle(
+        &mut self,
+        _inner_self: ActorRef<CkbChainMessage>,
+        message: CkbChainMessage,
+        _state: &mut MockChainActorState,
+    ) -> Result<Option<CkbChainMessage>, ActorProcessingErr> {
+        match message {
+            CkbChainMessage::PoolFeeRate(reply) => {
+                let _ = reply.send(self.0);
+                Ok(None)
+            }
+            _ => Ok(Some(message)),
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn MockChainActorMiddleware> {
+        Box::new(self.clone())
+    }
+}
+
+/// An opening and a cooperative close with no fee rate named pay what the pool asks; one that
+/// names a rate (control) pays that.
+#[tokio::test]
+async fn test_open_and_close_at_the_pool_fee_rate_when_none_is_asked() {
+    use crate::fiber::channel::ShutdownCommand;
+    let pool_rate = 5_000;
+    for asked in [None, Some(2_000u64)] {
+        let mut nodes = Vec::new();
+        for i in 0..2 {
+            let mut builder = NetworkNodeConfigBuilder::new()
+                .node_name(Some(format!("pool-rate-node-{i}")))
+                .base_dir_prefix(&format!("test-pool-rate-node-{i}-"))
+                .mock_chain_actor_middleware(Box::new(PoolAsks(pool_rate)));
+            if i == 1 {
+                builder = builder.fiber_config_updater(|config| {
+                    config.auto_accept_channel_ckb_funding_amount =
+                        Some(DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT);
+                });
+            }
+            nodes.push(NetworkNode::new_with_config(builder.build()).await);
+        }
+        let [mut node_a, mut node_b]: [NetworkNode; 2] = nodes.try_into().expect("2 nodes");
+        node_a.connect_to(&mut node_b).await;
+        let open = call!(node_a.network_actor, |reply| {
+            NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
+                OpenChannelCommand {
+                    pubkey: node_b.pubkey,
+                    public: false,
+                    one_way: false,
+                    shutdown_script: None,
+                    funding_amount: 100_000_000_000,
+                    funding_udt_type_script: None,
+                    commitment_fee_rate: None,
+                    commitment_delay_epoch: None,
+                    funding_fee_rate: asked,
+                    tlc_expiry_delta: None,
+                    tlc_min_value: None,
+                    tlc_fee_proportional_millionths: None,
+                    max_tlc_number_in_flight: None,
+                    max_tlc_value_in_flight: None,
+                },
+                reply,
+            ))
+        })
+        .expect("node_a alive")
+        .expect("open channel");
+        let channel_id = node_a
+            .expect_to_process_event(|event| match event {
+                NetworkServiceEvent::ChannelReady(_, channel_id, _) => Some(*channel_id),
+                _ => None,
+            })
+            .await;
+        let _ = open;
+        let opened = node_a.get_channel_actor_state(channel_id);
+        assert_eq!(
+            opened.funding_fee_rate,
+            asked.unwrap_or(pool_rate),
+            "funding fee rate"
+        );
+
+        call!(node_a.network_actor, |reply| {
+            NetworkActorMessage::new_command(FiberActorCommand::ControlFiberChannel(
+                crate::fiber::channel::ChannelCommandWithId {
+                    channel_id,
+                    command: ChannelCommand::Shutdown(
+                        ShutdownCommand {
+                            close_script: None,
+                            fee_rate: asked.map(ckb_types::core::FeeRate::from_u64),
+                            force: false,
+                        },
+                        reply,
+                    ),
+                },
+            ))
+        })
+        .expect("node_a alive")
+        .expect("shutdown");
+        let closing = node_a.get_channel_actor_state(channel_id);
+        assert_eq!(
+            closing
+                .local_shutdown_info
+                .as_ref()
+                .map(|info| info.fee_rate),
+            Some(asked.unwrap_or(pool_rate)),
+            "closing fee rate"
+        );
+    }
+}
