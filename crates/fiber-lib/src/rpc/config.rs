@@ -53,7 +53,7 @@ pub struct RpcConfig {
     /// tenants while its actors are busy.
     #[default(None)]
     #[arg(name = "RPC_MAX_CONNECTIONS", long = "rpc-max-connections", env)]
-    pub max_connections: Option<u32>,
+    pub max_connections: Option<usize>,
 
     /// How long one Biscuit authorization may run, in milliseconds (10 unless set). It is wall
     /// time: on a small machine under load a valid token can take longer and be refused.
@@ -63,7 +63,7 @@ pub struct RpcConfig {
         long = "rpc-biscuit-auth-max-time-ms",
         env
     )]
-    pub biscuit_auth_max_time_ms: Option<u64>,
+    pub biscuit_auth_max_time_ms: Option<usize>,
 }
 
 impl RpcConfig {

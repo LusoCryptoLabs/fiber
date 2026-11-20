@@ -584,7 +584,9 @@ pub mod server {
         } else {
             None
         };
-        crate::rpc::biscuit::set_biscuit_auth_max_time(config.biscuit_auth_max_time_ms);
+        crate::rpc::biscuit::set_biscuit_auth_max_time(
+            config.biscuit_auth_max_time_ms.map(|ms| ms as u64),
+        );
         let enable_auth = auth.is_some();
         let auth = Arc::new(auth.unwrap_or_else(BiscuitAuth::without_pubkey));
         let (stop_handle, handle) = stop_channel();
@@ -598,7 +600,9 @@ pub mod server {
                 ws_only: false,
                 cors_enabled: config.cors_enabled,
                 cors_allowed_origins: config.cors_allowed_origins.clone(),
-                max_connections: config.max_connections,
+                max_connections: config
+                    .max_connections
+                    .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
             },
         );
         if let (Some(listener), Some(methods)) = (ws_listener, ws_methods) {
@@ -612,7 +616,9 @@ pub mod server {
                     ws_only: true,
                     cors_enabled: config.cors_enabled,
                     cors_allowed_origins: config.cors_allowed_origins,
-                    max_connections: config.max_connections,
+                    max_connections: config
+                        .max_connections
+                        .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
                 },
             );
         }
