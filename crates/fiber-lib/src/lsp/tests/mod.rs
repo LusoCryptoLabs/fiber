@@ -4353,3 +4353,103 @@ fn settling_delivery_only_upgrades_failure_to_proven_success() {
     assert!(!failure.check_next_valid(&LspPaymentDeliveryStatus::Deferred));
     assert!(!success.check_next_valid(&LspPaymentDeliveryStatus::Deferred));
 }
+
+/// The delivery service answers an ask after the network gave up waiting: the port asks what it
+/// did, in order behind it, and keeps the payment it took.
+struct SlowDeliveryService {
+    answer_after_ms: u64,
+    takes: bool,
+    taken: Arc<Mutex<Option<crate::lsp::LspPaymentDelivery>>>,
+}
+
+#[async_trait]
+impl Actor for SlowDeliveryService {
+    type Msg = LspServiceMessage;
+    type State = ();
+    type Arguments = ();
+
+    async fn pre_start(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        _args: Self::Arguments,
+    ) -> Result<Self::State, ActorProcessingErr> {
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        _state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        match message {
+            LspServiceMessage::AcceptTrampolineDelivery(request, reply) => {
+                tokio::time::sleep(Duration::from_millis(self.answer_after_ms)).await;
+                let result = if self.takes {
+                    *self.taken.lock().unwrap() = Some(crate::lsp::LspPaymentDelivery {
+                        payment_hash: request.payment_hash,
+                        tenant_id: TenantId::new("u1").unwrap(),
+                        private_channel_id: Hash256::from([7; 32]),
+                        request,
+                        buffer_deadline: 1,
+                        status: LspPaymentDeliveryStatus::Deferred,
+                        attempt_count: 0,
+                        last_error: None,
+                        last_error_code: None,
+                        created_at: 0,
+                        updated_at: 0,
+                    });
+                    Ok(DeliveryDecision::Buffered)
+                } else {
+                    Err("rejected".to_string())
+                };
+                let _ = reply.send(result);
+            }
+            LspServiceMessage::GetPaymentDelivery(_, reply) => {
+                let _ = reply.send(Ok(self.taken.lock().unwrap().clone()));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_delivery_taken_after_the_wait_keeps_its_payment() {
+    let tenant = HostedTenantRecord {
+        tenant_id: TenantId::new("u1").unwrap(),
+        root_signer_pubkey: None,
+        tenant_pubkey: Privkey::from(&[1; 32]).pubkey(),
+        created_at: 42,
+    };
+    let request = hosted_forwarding_request(&tenant, Hash256::from([9; 32]), 1_000);
+    // (answers after, takes it, the port reports it taken)
+    for (answer_after_ms, takes, expect_taken) in
+        [(10, true, true), (300, true, true), (300, false, false)]
+    {
+        let taken = Arc::new(Mutex::new(None));
+        let (service, handle) = Actor::spawn(
+            None,
+            SlowDeliveryService {
+                answer_after_ms,
+                takes,
+                taken: taken.clone(),
+            },
+            (),
+        )
+        .await
+        .unwrap();
+        let decision =
+            crate::lsp::port::accept_trampoline_delivery_within(&service, &request, 100).await;
+        assert_eq!(
+            decision.is_ok(),
+            expect_taken,
+            "answered after {answer_after_ms} ms, taken {takes}: {decision:?}"
+        );
+        if expect_taken {
+            assert_eq!(decision.unwrap(), DeliveryDecision::Buffered);
+        }
+        service.stop(None);
+        handle.await.unwrap();
+    }
+}

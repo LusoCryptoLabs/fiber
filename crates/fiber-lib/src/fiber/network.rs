@@ -1384,6 +1384,13 @@ pub enum FiberActorCommand {
         error_code: TlcErrorCode,
         reply: RpcReplyPort<Result<bool, String>>,
     },
+    /// The hosted delivery port's answer on an incoming trampoline payment, asked outside this
+    /// actor's handler (`accept_or_dispatch_hosted_trampoline`).
+    #[cfg(not(target_arch = "wasm32"))]
+    HostedTrampolineDecision {
+        request: TrampolineForwardingRequest,
+        decision: Result<DeliveryDecision, String>,
+    },
     /// Continue settlement after the LSP has durably accepted this session's outcome.
     #[cfg(not(target_arch = "wasm32"))]
     SettleLspPaymentOutcome {
@@ -4149,6 +4156,12 @@ where
                     }
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            FiberActorCommand::HostedTrampolineDecision { request, decision } => {
+                // Boxed: this handler's future is polled on every message, and the debug-build
+                // stack has little room left.
+                Box::pin(self.on_hosted_trampoline_decision(state, request, decision)).await;
+            }
             FiberActorCommand::GetInflightPaymentCount(reply) => {
                 let _ = reply.send(Ok(state.inflight_payments.len() as u32));
             }
@@ -6123,6 +6136,50 @@ where
         Ok(receiver)
     }
 
+    /// Acts on the delivery port's answer for an incoming trampoline payment
+    /// (`FiberActorCommand::HostedTrampolineDecision`).
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn on_hosted_trampoline_decision(
+        &self,
+        state: &mut FiberActorState<S, C>,
+        request: TrampolineForwardingRequest,
+        decision: Result<DeliveryDecision, String>,
+    ) {
+        let payment_hash = request.payment_hash;
+        let previous_tlc = request.previous_tlc;
+        let failure = match decision {
+            Ok(DeliveryDecision::Buffered) => None,
+            Ok(DeliveryDecision::NotHosted) => {
+                self.dispatch_trampoline_payment(state, request).await.err()
+            }
+            Err(error) => {
+                // The port reports both "the service rejected this delivery" and
+                // "the service is unreachable"; either way the TLC cannot be
+                // forwarded now.
+                warn!(%payment_hash, "Hosted trampoline delivery unavailable: {error}");
+                Some(TlcErr::new_node_fail(
+                    TlcErrorCode::TemporaryNodeFailure,
+                    state.get_public_key(),
+                ))
+            }
+        };
+        if let Some(error) = failure {
+            // This TLC alone fails, as when the answer was awaited in the handler: never
+            // by payment hash, which would also fail a payment held for the same invoice.
+            let _ = state.network.send_message(FiberActorMessage::Event(
+                FiberActorEvent::AddTlcResult(
+                    payment_hash.into(),
+                    None,
+                    Err((
+                        ProcessingChannelError::TlcForwardingError(error.clone()),
+                        error,
+                    )),
+                    Some(previous_tlc),
+                ),
+            ));
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     async fn accept_or_dispatch_hosted_trampoline(
         &self,
@@ -6130,22 +6187,20 @@ where
         port: Arc<dyn HostedDeliveryPort>,
         request: TrampolineForwardingRequest,
     ) -> Result<(), TlcErr> {
-        match port.accept_trampoline_delivery(request.clone()).await {
-            Ok(DeliveryDecision::NotHosted) => {
-                self.dispatch_trampoline_payment(state, request).await
-            }
-            Ok(DeliveryDecision::Buffered) => Ok(()),
-            Err(error) => {
-                // The port reports both "the service rejected this delivery" and
-                // "the service is unreachable"; either way the TLC cannot be
-                // forwarded now.
-                warn!("Hosted trampoline delivery unavailable: {error}");
-                Err(TlcErr::new_node_fail(
-                    TlcErrorCode::TemporaryNodeFailure,
-                    state.get_public_key(),
-                ))
-            }
-        }
+        // The delivery service calls this actor while it delivers held payments (dispatch,
+        // upstream inspection, payment lookups). Waiting here for its answer held this actor,
+        // and every peer and RPC it serves, while such a call waited for it: the payment failed
+        // with TemporaryNodeFailure, 41 times in a load test on testnet (2026-10-12). Ask outside
+        // the handler, as for payment outcomes, and act on the answer when it comes back
+        // (HostedTrampolineDecision); the upstream TLC stays held meanwhile.
+        let network = state.network.clone();
+        crate::tasks::spawn(async move {
+            let decision = port.accept_trampoline_delivery(request.clone()).await;
+            let _ = network.send_message(FiberActorMessage::new_command(
+                FiberActorCommand::HostedTrampolineDecision { request, decision },
+            ));
+        });
+        Ok(())
     }
 
     #[cfg(not(target_arch = "wasm32"))]

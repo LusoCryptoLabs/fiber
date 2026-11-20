@@ -5961,3 +5961,96 @@ async fn test_trampoline_forward_ignores_open_local_hold_invoice() {
     )
     .await;
 }
+
+/// A delivery port that answers only when let go.
+#[derive(Debug)]
+struct GatedDeliveryPort {
+    asked: std::sync::Arc<tokio::sync::Notify>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl crate::fiber::delivery::HostedDeliveryPort for GatedDeliveryPort {
+    async fn accept_trampoline_delivery(
+        &self,
+        _request: TrampolineForwardingRequest,
+    ) -> Result<crate::fiber::delivery::DeliveryDecision, String> {
+        self.asked.notify_one();
+        self.release.notified().await;
+        Ok(crate::fiber::delivery::DeliveryDecision::NotHosted)
+    }
+
+    async fn decide_payment_outcome(
+        &self,
+        _request: crate::fiber::delivery::PaymentOutcomeRequest,
+    ) -> Result<crate::fiber::delivery::PaymentOutcomeDecision, String> {
+        Ok(crate::fiber::delivery::PaymentOutcomeDecision::SettleUpstream)
+    }
+
+    fn report_settled_payment(&self, _outcome: crate::fiber::delivery::SettledPaymentOutcome) {}
+
+    fn report_tenant_channel(&self, _tenant_pubkey: Pubkey, _channel_id: Hash256, _online: bool) {}
+}
+
+/// While the hosted delivery service makes up its mind about a trampoline payment, the node
+/// still serves its other work (the service itself calls it meanwhile); once it answers "not
+/// hosted", the payment is forwarded as usual.
+#[tokio::test]
+async fn test_hosted_delivery_is_consulted_outside_the_network_actor() {
+    init_tracing();
+    let (nodes, _channels) = create_n_nodes_network_with_visibility(
+        &[
+            ((0, 1), (MIN_RESERVED_CKB + 100000, HUGE_CKB_AMOUNT), true),
+            ((1, 2), (MIN_RESERVED_CKB + 100000, HUGE_CKB_AMOUNT), false),
+        ],
+        3,
+    )
+    .await;
+    let [node_a, node_b, node_c] = nodes.try_into().expect("3 nodes");
+    wait_until_node_supports_trampoline_routing(&node_a, &node_b).await;
+
+    let asked = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    node_b
+        .network_actor
+        .send_message(NetworkActorMessage::new_command(
+            crate::fiber::PublicNetworkCommand::SetDeliveryPort(std::sync::Arc::new(
+                GatedDeliveryPort {
+                    asked: asked.clone(),
+                    release: release.clone(),
+                },
+            )),
+        ))
+        .expect("set delivery port");
+
+    let (invoice, _preimage) = node_c.gen_basic_invoice(1000);
+    let payment_hash = node_a
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(500),
+            trampoline_hops: Some(vec![node_b.get_public_key()]),
+            ..Default::default()
+        })
+        .await
+        .expect("send payment")
+        .payment_hash;
+
+    tokio::time::timeout(Duration::from_secs(10), asked.notified())
+        .await
+        .expect("the delivery port is asked");
+    let info = ractor::call_t!(
+        node_b.network_actor,
+        |reply| NetworkActorMessage::new_command(crate::fiber::PublicNetworkCommand::NodeInfo(
+            (),
+            reply
+        )),
+        2_000
+    );
+    assert!(
+        matches!(info, Ok(Ok(_))),
+        "the node answers while the delivery service decides: {info:?}"
+    );
+
+    release.notify_one();
+    node_a.wait_until_success(payment_hash).await;
+}
