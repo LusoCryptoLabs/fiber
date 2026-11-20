@@ -390,16 +390,19 @@ pub(crate) async fn prepare_hosted_signature(
             {
                 for old in &previous.settlement.data.tlcs {
                     if !data.tlcs.iter().any(|t| t.payment_hash == old.payment_hash) {
+                        // A removal the driver holds no preimage for is a refund it approves
+                        // itself (authorize_cancellation).
                         let preimage = FIXTURE_PREIMAGES
                             .lock()
                             .unwrap()
                             .get(&old.payment_hash)
-                            .copied()
-                            .expect("test driver owns fulfillment preimage");
-                        signer
-                            .authorize_fulfillment(old.payment_hash, preimage)
-                            .await
-                            .unwrap();
+                            .copied();
+                        if let Some(preimage) = preimage {
+                            signer
+                                .authorize_fulfillment(old.payment_hash, preimage)
+                                .await
+                                .unwrap();
+                        }
                     }
                 }
             }

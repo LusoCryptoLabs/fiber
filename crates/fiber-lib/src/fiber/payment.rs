@@ -618,6 +618,28 @@ pub trait PaymentSessionExt {
     fn effective_status(&self, store: &impl ChannelActorStateStore) -> PaymentStatus;
 }
 
+/// Whether the peer removed, as failed, an outbound TLC of this session on one of its attempts'
+/// first-hop channels, and the removal is not applied yet.
+fn has_unapplied_failed_removal(
+    session: &PaymentSession,
+    store: &impl ChannelActorStateStore,
+) -> bool {
+    let session_key = session.session_key();
+    session
+        .attempts()
+        .filter_map(|attempt| attempt.first_hop_channel_outpoint())
+        .filter_map(|outpoint| store.get_channel_state_by_outpoint(outpoint))
+        .any(|channel| {
+            channel.tlc_state.offered_tlcs.tlcs.iter().any(|tlc| {
+                tlc.session_key() == session_key
+                    && !tlc
+                        .applied_flags
+                        .contains(fiber_types::AppliedFlags::REMOVE)
+                    && matches!(tlc.removed_reason, Some(RemoveTlcReason::RemoveTlcFail(_)))
+            })
+        })
+}
+
 /// Durable channel ownership, excluding a payer admission still only in a mailbox.
 pub(crate) fn attempt_has_channel_work(
     attempt: &Attempt,
@@ -709,7 +731,22 @@ impl SendPaymentResponse {
         store: &impl ChannelActorStateStore,
     ) -> Self {
         let status = session.effective_status(store);
-        Self::from_session_with_status(session, status)
+        let failed_removal = has_unapplied_failed_removal(&session, store);
+        let mut response = Self::from_session_with_status(session, status);
+        // The peer's removal of this payment's TLC as failed reaches the node before it is
+        // committed, and a signer outside the node signs the commitment that applies it only
+        // after approving the refund. The payment turns Failed only after that signature, so
+        // without this the channel waits on itself (testnet, 2026-10-06). A paid removal's
+        // preimage is already reported (`observe_tlc_preimages`).
+        if failed_removal
+            && response.payment_preimage.is_none()
+            && response.failed_error.is_none()
+            && response.status != PaymentStatus::Success
+        {
+            response.failed_error =
+                Some("the payment failed; its refund waits for this node's signature".to_string());
+        }
+        response
     }
 
     /// Build a response using a status already resolved by the list query.

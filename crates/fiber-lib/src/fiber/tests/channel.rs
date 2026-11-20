@@ -14640,6 +14640,209 @@ mod udt_funding_cell_capacity {
     }
 }
 
+async fn get_payment_over_rpc(
+    node: &NetworkNode,
+    payment_hash: Hash256,
+) -> fiber_json_types::GetPaymentCommandResult {
+    node.send_rpc_request(
+        "get_payment",
+        fiber_json_types::GetPaymentCommandParams {
+            payment_hash: payment_hash.into(),
+            tenant_id: None,
+        },
+    )
+    .await
+    .expect("get_payment")
+}
+
+/// A payment of a node with an external signer fails downstream. The peer's removal of the TLC
+/// as failed reaches the node, which must then sign the commitment that removes it, and its
+/// signer accepts that removal only once it has approved the refund. So get_payment reports the
+/// failure as soon as the node holds the removal, before the payment turns Failed; otherwise the
+/// channel waits on itself (testnet, 2026-10-06).
+#[cfg(all(feature = "lsp", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn test_external_signer_sees_its_payment_failure_before_signing() {
+    Box::pin(assert_external_signer_sees_its_payment_failure_before_signing()).await;
+}
+
+#[cfg(all(feature = "lsp", not(target_arch = "wasm32")))]
+async fn assert_external_signer_sees_its_payment_failure_before_signing() {
+    use crate::fiber::tests::external_signer_restart::{
+        get_signing_status, setup_restartable_external_channel, sign_and_submit,
+        RestartableExternalSigner,
+    };
+    use fiber_json_types::ChannelSigningStatus;
+
+    init_tracing();
+    let (_restartable, signer) = RestartableExternalSigner::create().await;
+    let ([tenant, peer], id) = Box::pin(setup_restartable_external_channel(false, &signer)).await;
+    let amount = 40_000;
+    // A hash the payee never made an invoice for: it fails the payment back.
+    let payment_hash = gen_rand_sha256_hash();
+    signer
+        .authorize_payment(fiber_lsp_sdk::PaymentAuthorization {
+            payment_hash,
+            hash_algorithm: fiber_types::HashAlgorithm::CkbHash,
+            inbound: false,
+            amount,
+            expires_at_ms: crate::now_timestamp_as_millis_u64() + 120_000,
+            min_tlc_expiry_delta_ms: 1,
+            max_tlc_expiry_ms: u64::MAX,
+        })
+        .await
+        .expect("authorize the payment");
+    tenant
+        .send_payment(SendPaymentCommand {
+            target_pubkey: Some(peer.pubkey),
+            amount: Some(amount),
+            payment_hash: Some(payment_hash),
+            ..Default::default()
+        })
+        .await
+        .expect("start the payment");
+    let mut seen_early = false;
+    let mut refund_approved = false;
+    let failed = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            // The request first, then the payment: a removal in that request is already held,
+            // so its failure is already reported.
+            let status = get_signing_status(&tenant, id).await.unwrap().status;
+            let payment = get_payment_over_rpc(&tenant, payment_hash).await;
+            if matches!(payment.status, fiber_json_types::PaymentStatus::Failed) {
+                break;
+            }
+            if payment.failed_error.is_some() && !refund_approved {
+                seen_early = true;
+                signer
+                    .authorize_cancellation(payment_hash)
+                    .await
+                    .expect("approve the refund");
+                refund_approved = true;
+            }
+            if matches!(status, ChannelSigningStatus::SignatureRequired { .. }) {
+                sign_and_submit(&tenant, &signer, id, status).await;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        seen_early,
+        "the failure was reported before the payment turned Failed"
+    );
+    assert!(failed.is_ok(), "the payment ends as failed");
+}
+
+/// A payment is marked Failed while its TLC is still out, as a retry that finds no route does
+/// (testnet, 2026-10-07), and the payee then pays that TLC. Its removal waits for the external
+/// signer, which approves it only on reading how the TLC ended, so get_payment reports the
+/// preimage the removal carries.
+#[cfg(all(feature = "lsp", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn test_external_signer_sees_a_preimage_after_its_payment_was_marked_failed() {
+    Box::pin(assert_external_signer_sees_a_preimage_after_its_payment_was_marked_failed()).await;
+}
+
+#[cfg(all(feature = "lsp", not(target_arch = "wasm32")))]
+async fn assert_external_signer_sees_a_preimage_after_its_payment_was_marked_failed() {
+    use crate::fiber::graph::NetworkGraphStateStore;
+    use crate::fiber::tests::external_signer_restart::{
+        get_signing_status, setup_restartable_external_channel, sign_and_submit,
+        RestartableExternalSigner,
+    };
+    use fiber_json_types::ChannelSigningStatus;
+
+    init_tracing();
+    let (_restartable, signer) = RestartableExternalSigner::create().await;
+    let ([tenant, peer], id) = Box::pin(setup_restartable_external_channel(false, &signer)).await;
+    let amount = 40_000;
+    let payment = tenant
+        .send_payment_keysend(&peer, amount, false)
+        .await
+        .expect("start keysend");
+    let payment_hash = payment.payment_hash;
+    // The payee's preimage is not handed to the signer here: it must read it from get_payment.
+    signer
+        .authorize_payment(fiber_lsp_sdk::PaymentAuthorization {
+            payment_hash,
+            hash_algorithm: fiber_types::HashAlgorithm::CkbHash,
+            inbound: false,
+            amount,
+            expires_at_ms: crate::now_timestamp_as_millis_u64() + 120_000,
+            min_tlc_expiry_delta_ms: 1,
+            max_tlc_expiry_ms: u64::MAX,
+        })
+        .await
+        .expect("authorize the payment");
+    let mut marked = false;
+    let mut reported = None;
+    let settled = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            // The request first: a removal it carries is already in the channel's state.
+            let status = get_signing_status(&tenant, id).await.unwrap().status;
+            let removal_waits = tenant
+                .get_channel_actor_state(id)
+                .tlc_state
+                .offered_tlcs
+                .tlcs
+                .iter()
+                .any(|tlc| {
+                    tlc.payment_hash == payment_hash
+                        && matches!(
+                            tlc.removed_reason,
+                            Some(RemoveTlcReason::RemoveTlcFulfill(_))
+                        )
+                        && !tlc.applied_flags.contains(AppliedFlags::REMOVE)
+                });
+            if removal_waits && !marked {
+                let mut session = tenant
+                    .store
+                    .get_payment_session(crate::fiber_types::PaymentSessionKey::from(payment_hash))
+                    .expect("payment session");
+                session.set_failed_status("Build payment route error: no route for a retry");
+                tenant.store.insert_payment_session(session);
+                marked = true;
+                let reply = get_payment_over_rpc(&tenant, payment_hash).await;
+                reported = reply.payment_preimage;
+                if let Some(preimage) = reported {
+                    signer
+                        .authorize_fulfillment(payment_hash, preimage.into())
+                        .await
+                        .expect("approve the fulfillment");
+                }
+            }
+            let out = tenant
+                .get_channel_actor_state(id)
+                .tlc_state
+                .offered_tlcs
+                .tlcs
+                .iter()
+                .any(|tlc| tlc.payment_hash == payment_hash);
+            if marked && !out {
+                break;
+            }
+            if matches!(status, ChannelSigningStatus::SignatureRequired { .. }) {
+                sign_and_submit(&tenant, &signer, id, status).await;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(marked, "the payee's removal reached the node");
+    let preimage: Hash256 = reported
+        .expect("the preimage is reported for a payment marked Failed")
+        .into();
+    assert_eq!(
+        Hash256::from(fiber_types::HashAlgorithm::CkbHash.hash(preimage.as_ref())),
+        payment_hash
+    );
+    assert!(
+        settled.is_ok(),
+        "the removal was signed and the channel moved on"
+    );
+}
+
 /// External V2 signing must pause without publishing or falling back to a local key.
 #[cfg(all(feature = "lsp", not(target_arch = "wasm32")))]
 #[tokio::test]
