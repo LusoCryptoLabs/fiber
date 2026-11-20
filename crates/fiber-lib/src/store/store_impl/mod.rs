@@ -2301,6 +2301,60 @@ impl Store {
         counts.initialized = true;
     }
 
+    /// Tests only: a watched channel's row with no payout lock, as the event path writes it.
+    #[cfg(test)]
+    pub(crate) fn clear_watch_channel_payout_lock_script(
+        &self,
+        node_id: &NodeId,
+        channel_id: &Hash256,
+    ) -> bool {
+        let key = [
+            &[WATCHTOWER_CHANNEL_PREFIX],
+            node_id.as_ref(),
+            channel_id.as_ref(),
+        ]
+        .concat();
+        let Some(value) = self.get(&key) else {
+            return false;
+        };
+        let mut data: ChannelData = deserialize_from(value.as_ref(), "ChannelData");
+        data.payout_lock_script = None;
+        let mut batch = self.batch();
+        batch.put(key, serialize_to_vec(&data, "ChannelData"));
+        batch.commit();
+        true
+    }
+
+    /// Sets the payout lock of a watched channel that has none; any other row is left as it is.
+    /// Returns whether it was set.
+    pub(crate) fn fill_watch_channel_payout_lock_script(
+        &self,
+        node_id: &NodeId,
+        channel_id: &Hash256,
+        payout_lock_script: Script,
+    ) -> bool {
+        let lock = self.watchtower_write_lock(node_id);
+        let _guard = lock.lock();
+        let key = [
+            &[WATCHTOWER_CHANNEL_PREFIX],
+            node_id.as_ref(),
+            channel_id.as_ref(),
+        ]
+        .concat();
+        let Some(value) = self.get(&key) else {
+            return false;
+        };
+        let mut data: ChannelData = deserialize_from(value.as_ref(), "ChannelData");
+        if data.payout_lock_script.is_some() {
+            return false;
+        }
+        data.payout_lock_script = Some(payout_lock_script);
+        let mut batch = self.batch();
+        batch.put(key, serialize_to_vec(&data, "ChannelData"));
+        batch.commit();
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn insert_watch_channel_inner(
         &self,

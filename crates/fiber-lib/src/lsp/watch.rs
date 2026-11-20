@@ -19,7 +19,21 @@ pub fn ensure_hosted_watch_channel(
     channel_id: Hash256,
 ) -> Result<(), String> {
     let node_id = tenant_watchtower_node_id(&tenant.tenant_pubkey);
-    if store.get_watch_channel(&node_id, &channel_id).is_some() {
+    if let Some(existing) = store.get_watch_channel(&node_id, &channel_id) {
+        // The tenant runtime's channel events may have made the row first, with no payout lock:
+        // the watchtower then settles the tenant's share to the LSP's own lock, which the tenant's
+        // signer refuses. The row takes the tenant's shutdown script once, as a row made here has.
+        if existing.payout_lock_script.is_none() {
+            let tenant_store =
+                store.namespaced(NodeNamespace::hosted_tenant(tenant.tenant_id.as_str()));
+            if let Some(state) = tenant_store.get_channel_actor_state(&channel_id) {
+                store.fill_watch_channel_payout_lock_script(
+                    &node_id,
+                    &channel_id,
+                    state.get_local_shutdown_script(),
+                );
+            }
+        }
         return Ok(());
     }
 

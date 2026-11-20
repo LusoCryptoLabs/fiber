@@ -1435,6 +1435,57 @@ async fn hosted_private_channel_registers_host_watch_and_survives_evict() {
     network.stop().await;
 }
 
+// The hosted runtime's channel events can make the host watch row before TenantChannelOnline, and
+// that row has no payout lock: the watchtower then settled the tenant's share after a force close to
+// the LSP's own lock, which the tenant's signer refuses, and the share waited on chain (dev chain
+// drill, 2026-11-20). TenantChannelOnline gives such a row the tenant's shutdown script.
+#[cfg(feature = "watchtower")]
+#[tokio::test]
+async fn hosted_watch_row_made_first_takes_the_tenant_shutdown_script() {
+    use crate::fiber::channel::ChannelActorStateStore;
+    init_tracing();
+
+    let network = create_lsp_test_network(
+        &[((0, 1), (HUGE_CKB_AMOUNT, HUGE_CKB_AMOUNT), true)],
+        2,
+        &[((0, TENANT_ID), (HUGE_CKB_AMOUNT, HUGE_CKB_AMOUNT))],
+    )
+    .await;
+    let tenant = network.tenant(0, TENANT_ID);
+    let store = &network.nodes[0].store;
+    let node_id = tenant_watchtower_node_id(&tenant.node.pubkey);
+    let expected = store
+        .namespaced(NodeNamespace::hosted_tenant(tenant.tenant_id.as_str()))
+        .get_channel_actor_state(&tenant.private_channel_id)
+        .expect("the tenant's channel state")
+        .get_local_shutdown_script();
+    // The row as the event path writes it.
+    assert!(store.clear_watch_channel_payout_lock_script(&node_id, &tenant.private_channel_id));
+    let record = crate::lsp::HostedTenantRecord {
+        tenant_id: tenant.tenant_id.clone(),
+        root_signer_pubkey: None,
+        tenant_pubkey: tenant.node.pubkey,
+        created_at: 0,
+    };
+    crate::lsp::watch::ensure_hosted_watch_channel(
+        &Default::default(),
+        store,
+        &record,
+        tenant.private_channel_id,
+    )
+    .expect("ensure the hosted watch row");
+    let watched = store
+        .get_watch_channel(&node_id, &tenant.private_channel_id)
+        .expect("host must watch the hosted private channel");
+    assert_eq!(
+        watched.payout_lock_script,
+        Some(expected),
+        "the tenant's share must settle to its own shutdown script"
+    );
+
+    network.stop().await;
+}
+
 #[tokio::test]
 async fn production_factory_activates_one_tenant_runtime_via_rpc() {
     init_tracing();
