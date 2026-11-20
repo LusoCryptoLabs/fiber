@@ -235,6 +235,27 @@ impl InternalResult {
         self.record_payment_fail_with_index(nodes, route_index, tlc_err)
     }
 
+    /// A temporary failure that our only peer on a two-node route reported, that peer being the
+    /// first trampoline of the payment (a hosted tenant paying through its LSP). It says nothing
+    /// of our own channel to the peer, which may be our only one: taking the peer for a failed
+    /// node put a failure of 0 on that channel, and a tenant could not pay for about an hour.
+    /// Such a failure is recorded nowhere, and the payment is not retried at once.
+    pub(crate) fn is_temporary_failure_of_trampoline_peer(
+        nodes: &[SessionRouteNode],
+        trampoline_hops: Option<&[Pubkey]>,
+        error_code: TlcErrorCode,
+        error_index: Option<usize>,
+    ) -> bool {
+        let [_, peer] = nodes else {
+            return false;
+        };
+        matches!(
+            error_code,
+            TlcErrorCode::TemporaryNodeFailure | TlcErrorCode::TemporaryChannelFailure
+        ) && error_index == Some(1)
+            && trampoline_hops.and_then(|hops| hops.first()) == Some(&peer.pubkey)
+    }
+
     pub fn record_payment_fail(&mut self, nodes: &[SessionRouteNode], tlc_err: TlcErr) -> bool {
         if let Some(TlcErrData::TrampolineFailed { node_id, .. }) = &tlc_err.extra_data {
             error!(

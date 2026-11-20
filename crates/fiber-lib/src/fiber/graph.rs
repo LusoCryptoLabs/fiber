@@ -1233,14 +1233,25 @@ where
         if !first_hop_error {
             self.untrack_attempt_router(attempt);
         }
-        let mut internal_result = InternalResult::default();
         let nodes = &attempt.route.nodes;
+        let session = self.store.get_payment_session(attempt.session_key());
+        let error_index = nodes
+            .iter()
+            .position(|node| Some(node.pubkey) == tlc_err.error_node_id());
+        if InternalResult::is_temporary_failure_of_trampoline_peer(
+            nodes,
+            session
+                .as_ref()
+                .and_then(|session| session.request.trampoline_hops.as_deref()),
+            tlc_err.error_code,
+            error_index,
+        ) {
+            return false;
+        }
+        let mut internal_result = InternalResult::default();
         let need_to_retry = internal_result.record_payment_fail(nodes, tlc_err);
         self.history.apply_internal_result(internal_result);
-        let is_send_payment_with_router = self
-            .store
-            .get_payment_session(attempt.session_key())
-            .is_some_and(|p| p.is_payment_with_router());
+        let is_send_payment_with_router = session.is_some_and(|p| p.is_payment_with_router());
         return need_to_retry && !is_send_payment_with_router;
     }
 
@@ -1254,14 +1265,22 @@ where
         route_index: usize,
     ) -> bool {
         self.untrack_attempt_router(attempt);
-        let mut internal_result = InternalResult::default();
         let nodes = &attempt.route.nodes;
+        let session = self.store.get_payment_session(attempt.session_key());
+        if InternalResult::is_temporary_failure_of_trampoline_peer(
+            nodes,
+            session
+                .as_ref()
+                .and_then(|session| session.request.trampoline_hops.as_deref()),
+            tlc_err.error_code,
+            Some(route_index),
+        ) {
+            return false;
+        }
+        let mut internal_result = InternalResult::default();
         let need_to_retry = internal_result.record_payment_fail_at_hop(nodes, route_index, tlc_err);
         self.history.apply_internal_result(internal_result);
-        let is_send_payment_with_router = self
-            .store
-            .get_payment_session(attempt.session_key())
-            .is_some_and(|p| p.is_payment_with_router());
+        let is_send_payment_with_router = session.is_some_and(|p| p.is_payment_with_router());
         return need_to_retry && !is_send_payment_with_router;
     }
 

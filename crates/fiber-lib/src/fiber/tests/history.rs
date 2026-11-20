@@ -1534,3 +1534,79 @@ fn record_payment_fail_with_index_does_not_panic_on_single_node_route() {
     let need_retry = result.record_payment_fail(&nodes, tlc_err);
     assert!(!need_retry);
 }
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_history_temporary_failure_of_the_trampoline_peer_keeps_our_channel() {
+    // A hosted tenant pays through its LSP as trampoline: the route is the tenant and the LSP, over
+    // the tenant's own channel. The LSP answered TemporaryNodeFailure while the payee behind it
+    // restarted; taking the LSP for a failed node put a failure of 0 on that channel, and the tenant
+    // could not pay at all for about an hour.
+    let route = |peer| {
+        vec![
+            SessionRouteNode {
+                pubkey: gen_rand_fiber_public_key(),
+                amount: 100,
+                channel_outpoint: gen_rand_channel_outpoint(),
+            },
+            SessionRouteNode {
+                pubkey: peer,
+                amount: 100,
+                channel_outpoint: gen_rand_channel_outpoint(),
+            },
+        ]
+    };
+    let peer = gen_rand_fiber_public_key();
+    let nodes = route(peer);
+    let through_peer = [peer, gen_rand_fiber_public_key()];
+    for error_code in [
+        TlcErrorCode::TemporaryNodeFailure,
+        TlcErrorCode::TemporaryChannelFailure,
+    ] {
+        assert!(InternalResult::is_temporary_failure_of_trampoline_peer(
+            &nodes,
+            Some(&through_peer),
+            error_code,
+            Some(1),
+        ));
+    }
+    // Controls, left to the usual accounting: the peer is the payee itself (no trampoline, as
+    // Public T delivering to a tenant), another trampoline, a lasting failure, our own node, or
+    // a longer route.
+    assert!(!InternalResult::is_temporary_failure_of_trampoline_peer(
+        &nodes,
+        None,
+        TlcErrorCode::TemporaryNodeFailure,
+        Some(1),
+    ));
+    assert!(!InternalResult::is_temporary_failure_of_trampoline_peer(
+        &nodes,
+        Some(&[gen_rand_fiber_public_key()]),
+        TlcErrorCode::TemporaryNodeFailure,
+        Some(1),
+    ));
+    assert!(!InternalResult::is_temporary_failure_of_trampoline_peer(
+        &nodes,
+        Some(&through_peer),
+        TlcErrorCode::PermanentNodeFailure,
+        Some(1),
+    ));
+    assert!(!InternalResult::is_temporary_failure_of_trampoline_peer(
+        &nodes,
+        Some(&through_peer),
+        TlcErrorCode::TemporaryChannelFailure,
+        Some(0),
+    ));
+    let mut longer = route(gen_rand_fiber_public_key());
+    longer.push(SessionRouteNode {
+        pubkey: peer,
+        amount: 100,
+        channel_outpoint: gen_rand_channel_outpoint(),
+    });
+    assert!(!InternalResult::is_temporary_failure_of_trampoline_peer(
+        &longer,
+        Some(&through_peer),
+        TlcErrorCode::TemporaryNodeFailure,
+        Some(2),
+    ));
+}

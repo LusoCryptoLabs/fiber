@@ -2981,3 +2981,81 @@ fn test_graph_find_path_rejects_hop_hint_expiry_delta_overflow() {
     eprintln!("debug router: {:?}", route);
     assert!(matches!(route, Err(PathFindError::Overflow(_))));
 }
+
+/// A tenant pays through its LSP as trampoline over its only channel; the LSP answers with a
+/// temporary failure about itself. Nothing is held against that channel. Control: the same
+/// failure from a peer that is the payee itself (no trampoline) is recorded as before.
+#[test]
+fn test_temporary_failure_of_the_trampoline_peer_is_not_recorded() {
+    use crate::fiber::graph::NetworkGraphStateStore;
+    use crate::fiber::payment::PaymentSessionExt;
+    use crate::fiber_types::{
+        Attempt, AttemptStatus, PaymentSession, SessionRoute, SessionRouteNode, TlcErr,
+        TlcErrorCode,
+    };
+
+    for through_trampoline in [true, false] {
+        let (store, _dir) = generate_store();
+        let source: crate::fiber_types::Pubkey = crate::gen_rand_fiber_public_key();
+        let lsp: crate::fiber_types::Pubkey = crate::gen_rand_fiber_public_key();
+        let payee: crate::fiber_types::Pubkey = crate::gen_rand_fiber_public_key();
+        let mut graph = NetworkGraph::new(store.clone(), source, true);
+        let payment_hash = crate::gen_rand_sha256_hash();
+        let target = if through_trampoline { payee } else { lsp };
+        let request = SendPaymentDataBuilder::new(target, 1_000, payment_hash)
+            .max_fee_amount(Some(100))
+            .trampoline_hops(through_trampoline.then(|| vec![lsp]))
+            .build()
+            .expect("payment request");
+        let session = PaymentSession::new_session(&store, request, 3);
+        store.insert_payment_session(session);
+        let now = crate::now_timestamp_as_millis_u64();
+        let attempt = Attempt {
+            upstream_tlc_key: None,
+            id: 1,
+            hash: payment_hash,
+            try_limit: 3,
+            tried_times: 1,
+            payment_hash,
+            route: SessionRoute {
+                nodes: vec![
+                    SessionRouteNode {
+                        pubkey: source,
+                        amount: 1_000,
+                        channel_outpoint: crate::gen_rand_channel_outpoint(),
+                    },
+                    SessionRouteNode {
+                        pubkey: lsp,
+                        amount: 1_000,
+                        channel_outpoint: crate::gen_rand_channel_outpoint(),
+                    },
+                ],
+            },
+            route_hops: vec![],
+            session_key: [0; 32],
+            preimage: None,
+            created_at: now,
+            last_updated_at: now,
+            last_error: None,
+            status: AttemptStatus::Inflight,
+        };
+        let need_retry = graph.record_attempt_fail(
+            &attempt,
+            TlcErr::new_node_fail(TlcErrorCode::TemporaryNodeFailure, lsp),
+            false,
+        );
+        let recorded = store.get_payment_history_results();
+        if through_trampoline {
+            assert!(!need_retry, "no retry at once");
+            assert!(
+                recorded.is_empty(),
+                "nothing held against our channel: {recorded:?}"
+            );
+        } else {
+            assert!(
+                recorded.iter().any(|(_, _, result)| result.fail_time != 0),
+                "the payee's failure is recorded as before: {recorded:?}"
+            );
+        }
+    }
+}
