@@ -7170,6 +7170,44 @@ async fn test_connect_to_peers_with_mutual_channel_on_restart_1() {
 }
 
 #[tokio::test]
+async fn test_reestablish_does_not_resend_announcement_signatures_on_a_ready_channel() {
+    init_tracing();
+
+    // A peer on an official release takes a late AnnouncementSignatures on a ready
+    // channel as a new ChannelReady and moves both commitment numbers, so the next
+    // reestablish fails. Recovery must not send it once the announcement is complete.
+    let (mut node_a, mut node_b, channel_id, _) =
+        NetworkNode::new_2_nodes_with_established_channel(100000000000, 11800000000, true).await;
+    for node in [&node_a, &node_b] {
+        let state = node.get_channel_actor_state(channel_id);
+        assert!(state
+            .public_channel_info
+            .as_ref()
+            .is_some_and(|info| info.remote_channel_announcement_signature.is_some()));
+        assert!(!state.should_replay_announcement_signature());
+    }
+    let late_signature = vec!["Ignored AnnouncementSignatures on a ready channel".to_string()];
+    node_b.add_unexpected_events(late_signature).await;
+
+    for _ in 0..2 {
+        node_a.restart().await;
+        node_a
+            .expect_event(
+                |event| matches!(event, NetworkServiceEvent::PeerConnected(id, _addr) if id == &node_b.pubkey),
+            )
+            .await;
+        node_a
+            .expect_debug_event("Reestablished channel in ChannelReady")
+            .await;
+        node_b
+            .expect_debug_event("Reestablished channel in ChannelReady")
+            .await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(node_b.get_triggered_unexpected_events().await.is_empty());
+}
+
+#[tokio::test]
 async fn test_reestablished_channel_ready_notification_is_not_delayed() {
     init_tracing();
 
