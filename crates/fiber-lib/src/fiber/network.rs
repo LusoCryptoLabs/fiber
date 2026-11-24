@@ -2115,6 +2115,7 @@ where
                 is_internal_channel: false,
                 peer_response_timeout_ms: config.peer_channel_response_timeout_ms(),
             },
+            hosting_node: None,
             inflight_payments: Default::default(),
             pending_trampoline_settlements: Default::default(),
             pending_tenant_opening_replies: HashMap::new(),
@@ -7512,6 +7513,8 @@ pub struct FiberActorState<S, C> {
     // The features of the node, used to indicate the capabilities of the node.
     features: FeatureVector,
     channel_ephemeral_config: ChannelEphemeralConfig,
+    // In a hosted tenant runtime, the Public T node that hosts it in process.
+    hosting_node: Option<Pubkey>,
 
     // Inflight payment actors
     inflight_payments: HashMap<PaymentSessionKey, ActorRef<PaymentActorMessage>>,
@@ -8504,7 +8507,8 @@ where
                 store,
                 self.store_actor.clone(),
             )
-            .with_signing_events(self.signing_events.clone()),
+            .with_signing_events(self.signing_events.clone())
+            .with_hosting_node(self.hosting_node),
             ChannelInitializationParameter {
                 operation: ChannelInitializationOperation::OpenChannel(OpenChannelParameter {
                     funding_amount,
@@ -8645,7 +8649,8 @@ where
                 store,
                 self.store_actor.clone(),
             )
-            .with_signing_events(self.signing_events.clone()),
+            .with_signing_events(self.signing_events.clone())
+            .with_hosting_node(self.hosting_node),
             ChannelInitializationParameter {
                 operation: ChannelInitializationOperation::OpenChannelWithExternalFunding(
                     OpenChannelWithExternalFundingParameter {
@@ -8752,7 +8757,8 @@ where
                 store,
                 self.store_actor.clone(),
             )
-            .with_signing_events(self.signing_events.clone()),
+            .with_signing_events(self.signing_events.clone())
+            .with_hosting_node(self.hosting_node),
             ChannelInitializationParameter {
                 operation: ChannelInitializationOperation::AcceptChannel(AcceptChannelParameter {
                     funding_amount,
@@ -9421,7 +9427,8 @@ where
                 self.store.clone(),
                 self.store_actor.clone(),
             )
-            .with_signing_events(self.signing_events.clone()),
+            .with_signing_events(self.signing_events.clone())
+            .with_hosting_node(self.hosting_node),
             ChannelInitializationParameter {
                 operation: ChannelInitializationOperation::RestoreOfflineChannel(channel_id),
                 ephemeral_config: self.channel_ephemeral_config.clone(),
@@ -10382,6 +10389,8 @@ pub struct NetworkActorStartArguments {
 pub(crate) struct HostedTenantActorStartArguments {
     pub config: FiberConfig,
     pub default_shutdown_script: Script,
+    /// The Public T node hosting this tenant in process.
+    pub hosting_node: Pubkey,
 }
 
 /// A local-only Fiber data-plane actor for one hosted tenant.
@@ -10422,6 +10431,7 @@ where
         let HostedTenantActorStartArguments {
             config,
             default_shutdown_script,
+            hosting_node,
         } = args;
         let kp = config
             .read_or_generate_secret_key()
@@ -10435,7 +10445,7 @@ where
             [kp.as_ref(), entropy_rand.as_slice()].concat().as_slice(),
             b"FIBER_NETWORK_ENTROPY",
         );
-        let state = self.core.build_actor_state(
+        let mut state = self.core.build_actor_state(
             &config,
             FiberActorStateArgs {
                 private_key,
@@ -10446,6 +10456,8 @@ where
                 features: config.gen_node_features(),
             },
         );
+        // Set before post_start restores persisted channels, so restored actors see it too.
+        state.hosting_node = Some(hosting_node);
         Ok(state)
     }
 }
@@ -11488,6 +11500,7 @@ pub(crate) async fn start_hosted_tenant_actor<
     store_actor: Option<ActorRef<StoreActorMessage>>,
     network_graph: Arc<RwLock<NetworkGraph<S>>>,
     default_shutdown_script: Script,
+    hosting_node: Pubkey,
 ) -> Result<FiberActorRef, String> {
     let actor_name = format!("HostedTenant {:?}", config.public_key());
     Actor::spawn_linked(
@@ -11506,6 +11519,7 @@ pub(crate) async fn start_hosted_tenant_actor<
         HostedTenantActorStartArguments {
             config,
             default_shutdown_script,
+            hosting_node,
         },
         root_actor,
     )

@@ -201,6 +201,7 @@ impl<C: CkbChainClient + Clone + Send + Sync + 'static> TenantRuntimeFactory
             None,
             graph,
             self.default_shutdown_script.clone(),
+            public_node_id,
         )
         .await?;
         // Live updates while the tenant is running. Evict stops this loop but

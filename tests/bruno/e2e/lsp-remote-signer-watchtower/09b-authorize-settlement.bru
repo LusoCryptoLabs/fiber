@@ -15,14 +15,16 @@ headers {
 }
 
 body:json {
-  {"type":"Watchtower","channel_id":"placeholder","destination":{},"max_fee":10000}
+  {"type":"Watchtower","channel_id":"placeholder","destination":{},"fee_sponsor":{},"max_fee":10000}
 }
 
 script:pre-request {
   const body = req.getBody();
   body.channel_id = bru.getVar("REMOTE_CHANNEL_ID");
-  // Explicit fixture consent: settlement and sponsor change go to Public T.
-  body.destination = bru.getVar("REMOTE_PEER_SHUTDOWN_SCRIPT");
+  // The tenant's share settles to the tenant's own shutdown script; Public T, as the watchtower
+  // operator, funds the fee and takes the fee change.
+  body.destination = bru.getVar("REMOTE_FUNDING_SCRIPT");
+  body.fee_sponsor = bru.getVar("REMOTE_PEER_SHUTDOWN_SCRIPT");
   req.setBody(body);
 }
 

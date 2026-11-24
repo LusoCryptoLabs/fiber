@@ -4798,6 +4798,53 @@ async fn test_v2_restart_resets_ack_and_close_peer_waits() {
 }
 
 #[tokio::test]
+async fn test_hosted_tenant_waits_for_its_hosting_node_but_not_for_other_peers() {
+    // A hosted tenant's channel to the Public T hosting it waits on the tenant's own signer;
+    // a channel to any other peer still closes when the peer stops answering.
+    for to_hosting_node in [true, false] {
+        let (mut a, mut b, id) =
+            create_nodes_with_established_channel(100000000000, 11800000000, false).await;
+        let mut state = a.get_channel_actor_state(id);
+        let myself = a.get_channel_actor(id).await.unwrap();
+        a.stop().await;
+        b.stop().await;
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let (network, task) = Actor::spawn(None, CaptureNetwork, captured).await.unwrap();
+        let hosting_node = if to_hosting_node { b.pubkey } else { a.pubkey };
+        let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None)
+            .with_hosting_node(Some(hosting_node));
+        state.network = Some(network.clone().into());
+        state.prepare_outgoing_v2(false).unwrap();
+        state.tlc_state.waiting_ack = true;
+        a.store.insert_channel_actor_state(state);
+
+        let mut restored = actor
+            .pre_start(
+                myself,
+                super::ChannelInitializationParameter {
+                    operation: super::ChannelInitializationOperation::RestoreOfflineChannel(id),
+                    ephemeral_config: Default::default(),
+                    private_key: a.private_key.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            restored.ephemeral_config.is_internal_channel,
+            to_hosting_node
+        );
+        // The peer has not acknowledged for far longer than the response timeout.
+        if let Some(outgoing) = restored.session.outgoing.as_mut() {
+            outgoing.peer_wait_started_at = 0;
+        }
+        assert_eq!(restored.peer_does_not_reply_ack_in_time(), !to_hosting_node);
+        network.stop(None);
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn test_v2_close_peer_obligations_timeout_normal_and_reconnect() {
     for closing in [false, true] {
         for reconnect in [false, true] {

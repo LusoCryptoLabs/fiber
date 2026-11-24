@@ -1286,6 +1286,8 @@ impl ChannelActorStateStore for Store {
     fn is_internal_channel(&self, peer: &Pubkey) -> Result<bool, String> {
         // Only Public T owns hosted peers. Tenant stores must retain their own
         // timeout policy and must not resolve peers through the host's registry.
+        // A tenant's channel to the Public T hosting it is resolved by its runtime
+        // instead (`ChannelActor::with_hosting_node`).
         if self.namespace.is_some() {
             return Ok(false);
         }

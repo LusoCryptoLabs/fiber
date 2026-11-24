@@ -137,6 +137,38 @@ impl DevChain {
         ])
     }
 
+    /// Code deps of `tx` that provide the UDT script of its first output, by data hash.
+    pub(crate) async fn udt_code_deps(&self, tx: &ckb_types::packed::Transaction) -> Result<Vec<CellDep>> {
+        let Some(output) = tx.raw().outputs().get(0) else {
+            return Ok(Vec::new());
+        };
+        let Some(udt) = output.type_().to_opt() else {
+            return Ok(Vec::new());
+        };
+        let hash_type: u8 = udt.hash_type().into();
+        if hash_type == 1 {
+            // A type-id reference cannot be checked by data hash here.
+            return Ok(Vec::new());
+        }
+        let mut found = Vec::new();
+        for dep in tx.raw().cell_deps().into_iter() {
+            let kind: u8 = dep.dep_type().into();
+            if kind != 0 {
+                continue;
+            }
+            let point = dep.out_point();
+            let index: u32 = point.index().unpack();
+            let (dep_tx, _) = self.committed(&point.tx_hash()).await?;
+            let Some(data) = dep_tx.inner.outputs_data.get(index as usize) else {
+                continue;
+            };
+            if ckb_types::packed::CellOutput::calc_data_hash(data.as_bytes()) == udt.code_hash() {
+                found.push(dep);
+            }
+        }
+        Ok(found)
+    }
+
     async fn lineage(&self, source: Hash256, outpoint: &OutPoint) -> Result<()> {
         ensure!(
             outpoint.index() == 0u32.pack(),
@@ -147,7 +179,8 @@ impl DevChain {
         for _ in 0..128 {
             let (tx, _) = self.committed(&current.tx_hash()).await?;
             let packed: ckb_types::packed::Transaction = tx.inner.clone().into();
-            if matches_commitment(source, &packed, self.funding_deps.as_deref()) {
+            let udt_deps = self.udt_code_deps(&packed).await?;
+            if matches_commitment(source, &packed, self.funding_deps.as_deref(), &udt_deps) {
                 return Ok(());
             }
             let output = tx.inner.outputs.first().context("missing descendant")?;
@@ -240,17 +273,25 @@ impl DevChain {
 // Fiber signs the raw transaction with cell_deps cleared, and installs current
 // funding deps at broadcast. Resolve that signed template against a committed
 // transaction, checking the independently approved deps as well as its message.
+// A UDT channel's commitment also carries the UDT code dep after the funding deps. Such a
+// dep is accepted only when it is a code dep whose cell data hashes to the code hash of the
+// UDT type on the commitment output (checked by `udt_code_deps`).
 fn matches_commitment(
     source: Hash256,
     tx: &ckb_types::packed::Transaction,
     funding_deps: Option<&[CellDep]>,
+    udt_deps: &[CellDep],
 ) -> bool {
     if tx.calc_tx_hash() == ckb_types::packed::Byte32::from(source) {
         return true;
     }
     Hash256::from(fiber_types::compute_tx_message(tx)) == source
-        && funding_deps
-            .is_some_and(|deps| tx.raw().cell_deps().into_iter().collect::<Vec<_>>() == deps)
+        && funding_deps.is_some_and(|deps| {
+            let got = tx.raw().cell_deps().into_iter().collect::<Vec<_>>();
+            got.len() >= deps.len()
+                && got[..deps.len()] == *deps
+                && got[deps.len()..].iter().all(|dep| udt_deps.contains(dep))
+        })
 }
 
 fn epoch_mature(tip: u64, origin: Option<u64>, delay: u64) -> Result<bool> {
@@ -349,9 +390,9 @@ mod tests {
             .raw(signed.raw().as_builder().cell_deps(deps.clone()).build())
             .build();
         assert_ne!(signed.calc_tx_hash(), broadcast.calc_tx_hash());
-        assert!(matches_commitment(source, &broadcast, Some(&deps)));
-        assert!(!matches_commitment(source, &broadcast, None));
-        assert!(!matches_commitment(source, &broadcast, Some(&[])));
+        assert!(matches_commitment(source, &broadcast, Some(&deps), &[]));
+        assert!(!matches_commitment(source, &broadcast, None, &[]));
+        assert!(!matches_commitment(source, &broadcast, Some(&[]), &[]));
         let altered = broadcast
             .clone()
             .as_builder()
@@ -365,7 +406,7 @@ mod tests {
                     .build(),
             )
             .build();
-        assert!(!matches_commitment(source, &altered, Some(&deps)));
+        assert!(!matches_commitment(source, &altered, Some(&deps), &[]));
     }
 
     async fn mock_chain(

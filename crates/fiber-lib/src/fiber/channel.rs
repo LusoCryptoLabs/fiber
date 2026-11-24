@@ -477,7 +477,9 @@ pub struct ChannelEphemeralConfig {
     pub funding_timeout_seconds: u64,
     // Timeout to abort an external funding channel while waiting for signed tx submission
     pub external_funding_timeout_seconds: u64,
-    /// Whether this is Public T's internal channel to a registered hosted tenant.
+    /// Whether this is an internal channel between Public T and a hosted tenant, seen from
+    /// either side: Public T's channel to a registered hosted tenant, or a hosted tenant's
+    /// channel to the Public T that hosts it in process.
     /// Resolved at actor startup or restore, independently of runtime or signer availability.
     pub is_internal_channel: bool,
     // Runtime state for external funding flow; this is intentionally not persisted.
@@ -540,6 +542,8 @@ pub struct ChannelActor<S> {
     network: FiberActorRef,
     store: S,
     store_actor: Option<ActorRef<StoreActorMessage>>,
+    /// In a hosted tenant runtime, the Public T node that hosts it in process.
+    hosting_node: Option<Pubkey>,
 }
 
 impl<S> ChannelActor<S>
@@ -560,6 +564,7 @@ where
             network: network.into(),
             store,
             store_actor,
+            hosting_node: None,
         }
     }
 
@@ -569,6 +574,18 @@ where
     ) -> Self {
         self.signing_events = events;
         self
+    }
+
+    pub(crate) fn with_hosting_node(mut self, hosting_node: Option<Pubkey>) -> Self {
+        self.hosting_node = hosting_node;
+        self
+    }
+
+    /// A hosted tenant's channel to the Public T hosting it waits on the tenant's own signer,
+    /// like Public T's side of the same channel: only TLC safety deadlines may close it.
+    /// A channel to any other peer keeps the ordinary response timeout.
+    fn is_channel_to_hosting_node(&self) -> bool {
+        self.hosting_node == Some(self.remote_pubkey)
     }
 
     pub fn get_local_pubkey(&self) -> Pubkey {
@@ -4848,10 +4865,11 @@ where
         myself: ActorRef<Self::Msg>,
         args: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
-        let is_internal_channel = self
-            .store
-            .is_internal_channel(&self.remote_pubkey)
-            .map_err(ProcessingChannelError::InvalidState)?;
+        let is_internal_channel = self.is_channel_to_hosting_node()
+            || self
+                .store
+                .is_internal_channel(&self.remote_pubkey)
+                .map_err(ProcessingChannelError::InvalidState)?;
         // startup the event processing
         let mut state = match args.operation {
             ChannelInitializationOperation::AcceptChannel(AcceptChannelParameter {

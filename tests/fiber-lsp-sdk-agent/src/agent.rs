@@ -213,6 +213,11 @@ pub enum FixtureAuthorization {
         #[serde(deserialize_with = "deserialize_invoice_terms")]
         terms: fiber_lsp_sdk::PaymentAuthorization,
     },
+    /// Approve refunding an unresolved TLC that the LSP failed back.
+    Cancellation {
+        channel_id: Hash256,
+        payment_hash: Hash256,
+    },
     /// Approve settlement after the fixture recipient reveals a matching preimage.
     Fulfillment {
         channel_id: Hash256,
@@ -246,6 +251,9 @@ pub enum FixtureAuthorization {
         channel_id: Hash256,
         destination: ckb_jsonrpc_types::Script,
         max_fee: u64,
+        /// Optional separate lock for the sponsor's fee inputs and change.
+        #[serde(default)]
+        fee_sponsor: Option<ckb_jsonrpc_types::Script>,
     },
 }
 
@@ -271,6 +279,9 @@ pub enum PreimageTarget {
 struct WatchtowerApproval {
     destination: ckb_jsonrpc_types::Script,
     max_fee: u64,
+    /// Lock of the watchtower operator's fee inputs and fee change, when it is not `destination`.
+    #[serde(default)]
+    fee_sponsor: Option<ckb_jsonrpc_types::Script>,
 }
 
 /// A signature accepted by the watchtower RPC, including the exercised key path.
@@ -513,6 +524,16 @@ impl<R: FiberRpc, S: SignerStore> Agent<R, S> {
                     .authorize_fulfillment(payment_hash, preimage)
                     .await?;
             }
+            FixtureAuthorization::Cancellation {
+                channel_id,
+                payment_hash,
+            } => {
+                self.session
+                    .channel_signer(channel_id)
+                    .await?
+                    .authorize_cancellation(payment_hash)
+                    .await?;
+            }
             FixtureAuthorization::Invoice {
                 channel_id,
                 terms,
@@ -580,6 +601,7 @@ impl<R: FiberRpc, S: SignerStore> Agent<R, S> {
                 channel_id,
                 destination,
                 max_fee,
+                fee_sponsor,
             } => {
                 anyhow::ensure!(self.binding(channel_id).is_some(), "unknown channel");
                 anyhow::ensure!(max_fee > 0, "fee cap must be positive");
@@ -589,6 +611,7 @@ impl<R: FiberRpc, S: SignerStore> Agent<R, S> {
                     WatchtowerApproval {
                         destination,
                         max_fee,
+                        fee_sponsor,
                     },
                 );
                 atomic_write(
@@ -715,6 +738,17 @@ impl<R: FiberRpc, S: SignerStore> Agent<R, S> {
         channel_id: Hash256,
         status: fiber_json_types::ChannelSigningStatus,
     ) -> Result<()> {
+        // Test-only: hold every channel signature to emulate a slow or absent wallet signer.
+        if let Some(ms) = std::env::var("AGENT_SIGN_DELAY_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+        {
+            if !matches!(status, fiber_json_types::ChannelSigningStatus::NoSignatureRequired) {
+                tracing::info!("fixture signing delay {ms} ms for {channel_id:#x}");
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            }
+        }
         match self
             .session
             .handle_channel_status(channel_id, status, now_ms())
@@ -789,6 +823,11 @@ impl<R: FiberRpc, S: SignerStore> Agent<R, S> {
         let WatchtowerSigningStatus::SignatureRequired { content, .. } = &status else {
             unreachable!()
         };
+        // A UDT channel's settlement also needs the UDT code dep. Accept only deps the
+        // independent chain source proves are that UDT's code (by data hash).
+        let mut deps = deps;
+        let request: ckb_types::packed::Transaction = content.transaction.clone().into();
+        deps.extend(chain.udt_code_deps(&request).await?);
         let authorization = self
             .watchtower_authorization(channel_id, content, approval, &chain, deps)
             .await?;
@@ -835,13 +874,15 @@ impl<R: FiberRpc, S: SignerStore> Agent<R, S> {
             )
         })?;
         let destination: ckb_types::packed::Script = approval.destination.into();
+        let fee_sponsor_lock: Option<ckb_types::packed::Script> = approval.fee_sponsor.map(Into::into);
+        let sponsor = fee_sponsor_lock.clone().unwrap_or_else(|| destination.clone());
         let mut total = 0u64;
         let mut additional_inputs = Vec::new();
         for (index, input) in tx.raw().inputs().into_iter().enumerate() {
             let cell = chain.live_cell(&input.previous_output()).await?;
             if index > 0 {
                 anyhow::ensure!(
-                    cell.output.lock() == destination
+                    cell.output.lock() == sponsor
                         && cell.output.type_().to_opt().is_none()
                         && cell.data.is_empty(),
                     "unapproved sponsor input"
@@ -862,7 +903,7 @@ impl<R: FiberRpc, S: SignerStore> Agent<R, S> {
         Ok(fiber_lsp_sdk::OnchainSpendAuthorization {
             source,
             destination,
-            fee_sponsor_lock: None,
+            fee_sponsor_lock,
             fee: total,
             additional_inputs,
             cell_deps: deps,
@@ -1935,6 +1976,7 @@ mod tests {
         let mut approval = WatchtowerApproval {
             destination: authorization.destination.clone().into(),
             max_fee: 4,
+            fee_sponsor: None,
         };
         assert!(reopened
             .watchtower_authorization(channel_id(), &content, approval.clone(), &chain, vec![])
@@ -1961,6 +2003,7 @@ mod tests {
                 channel_id: channel_id(),
                 destination: approval.destination,
                 max_fee: approval.max_fee,
+                fee_sponsor: None,
             })
             .await
             .unwrap();
